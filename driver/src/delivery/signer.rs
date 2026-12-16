@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
@@ -9,6 +9,7 @@ use http_msgsign_draft::{
     sign::{RequestSign, SignatureParams, SignerKey},
 };
 use kernel::KernelError;
+use port::clock::Clock;
 
 use crate::{
     keys::DevelopmentKey,
@@ -20,14 +21,16 @@ use crate::{
 pub(crate) struct RequestSigner {
     key: DevelopmentKey,
     key_id: String,
+    clock: Arc<dyn Clock>,
 }
 
 impl RequestSigner {
-    pub(crate) fn new(key: DevelopmentKey, key_id: String) -> Self {
-        Self { key, key_id }
+    pub(crate) fn new(key: DevelopmentKey, key_id: String, clock: Arc<dyn Clock>) -> Self {
+        Self { key, key_id, clock }
     }
 
-    /// Builds a signed `POST` of an activity to `destination`.
+    /// Builds a signed `POST` of an activity to `destination`, dated with what
+    /// the clock reads.
     pub(crate) async fn sign_post(
         &self,
         destination: &str,
@@ -44,7 +47,7 @@ impl RequestSigner {
             .to_string();
         let request = Request::post(uri)
             .header(header::HOST, host)
-            .header(header::DATE, httpdate::fmt_http_date(SystemTime::now()))
+            .header(header::DATE, httpdate::fmt_http_date(self.clock.now()))
             .header(header::CONTENT_TYPE, ACTIVITY_JSON)
             .body(Full::new(Bytes::from(body)))
             .change_context(KernelError::Malformed)?;

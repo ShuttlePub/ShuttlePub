@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -14,6 +15,7 @@ use http_msgsign_draft::{
     sign::{VerifierKey, headers::SignatureInput},
 };
 use kernel::{KernelError, community::PublicKey, intake::HttpSignatureVerifier};
+use port::clock::Clock;
 use rsa::{
     RsaPublicKey,
     pkcs1v15::{Signature, VerifyingKey},
@@ -26,8 +28,17 @@ use crate::signature::{ALGORITHM, REQUEST_TARGET, REQUIRED_COMPONENTS, Sha256Has
 
 const MAX_CLOCK_SKEW: Duration = Duration::from_secs(300);
 
-/// Verifies signatures of requests other servers send to the local inbox.
-pub struct SignatureVerifier;
+/// Verifies signatures of requests other servers send to the local inbox. A
+/// request's `Date` must be within five minutes of what `clock` reads.
+pub struct SignatureVerifier {
+    clock: Arc<dyn Clock>,
+}
+
+impl SignatureVerifier {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self { clock }
+    }
+}
 
 impl HttpSignatureVerifier for SignatureVerifier {
     fn inspect(&self, request: &Request<Bytes>) -> Result<String, Report<KernelError>> {
@@ -44,7 +55,7 @@ impl HttpSignatureVerifier for SignatureVerifier {
             return Err(Report::new(KernelError::InvalidSignature)
                 .attach(format!("unsupported algorithm {}", input.algorithm())));
         }
-        check_freshness(request.headers())?;
+        check_freshness(request.headers(), self.clock.now())?;
         let key = RemoteKey::new(key)?;
         let request = copy_request(request)
             .verify_digest::<Sha256Hasher>()
@@ -115,14 +126,13 @@ fn signature_input(headers: &HeaderMap) -> Result<SignatureInput, Report<KernelE
     SignatureInput::from_header(&checked).change_context(KernelError::InvalidSignature)
 }
 
-fn check_freshness(headers: &HeaderMap) -> Result<(), Report<KernelError>> {
+fn check_freshness(headers: &HeaderMap, now: SystemTime) -> Result<(), Report<KernelError>> {
     let date = headers
         .get(header::DATE)
         .ok_or_else(|| Report::new(KernelError::InvalidSignature).attach("no Date header"))?
         .to_str()
         .change_context(KernelError::InvalidSignature)?;
     let date = httpdate::parse_http_date(date).change_context(KernelError::InvalidSignature)?;
-    let now = SystemTime::now();
     let skew = now
         .duration_since(date)
         .or_else(|_| date.duration_since(now))

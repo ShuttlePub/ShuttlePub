@@ -3,9 +3,12 @@
   "path": "shuttlepub.producer.v1.ProducerEvent",
   "revision": 1,
   "content_type": "application/json",
-  "shape_sha256": "5f35f35e9065d4ea749bd91b7d503d6b280be065b8406f10660c855892ddc186",
+  "shape_sha256": "7010102d90190695a868fd6fb38d3aceb20ad22be67261bed24b205c82dd65b4",
   "shape": {
     "node": "enum",
+    "attrs": [
+      "serde(tag = \"type\")"
+    ],
     "variants": [
       {
         "name": "FederationAccepted",
@@ -128,9 +131,9 @@
   },
   "info": {
     "type": "kernel::producer::event::ProducerEvent",
-    "codec": "kernel::producer::event::ProducerCodec",
+    "codec": "kernel::codec::JsonCodec",
     "crate": "kernel",
-    "serialize": "absent",
-    "deserialize": "absent"
+    "serialize": "derived",
+    "deserialize": "derived"
   }
 }

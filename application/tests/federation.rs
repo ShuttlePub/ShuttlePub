@@ -2,6 +2,13 @@
 //! with every port replaced by an in-memory fake and the events kept in
 //! nitinol's in-memory store: no HTTP server, no database and no network. The
 //! fakes record their calls so that the tests can see which ports were used.
+//!
+//! Every test runs on paused time. Nothing here waits on I/O, so the runtime
+//! moves the clock on whenever every task is waiting on a timer: idle
+//! timeouts, the reaction's polling and the deadlines of the waits below are
+//! all virtual, and a wait for an idle timeout ends once the timeout has
+//! fired and everything it set off has run, however long that takes in real
+//! time.
 
 use std::{
     error::Error,
@@ -13,7 +20,7 @@ use application::{
     ApplicationError,
     delivery::{AcceptDelivery, accept_delivery_projection},
     eventsource::DependOnEventSourceSystem,
-    intake::{IdentifiedFollow, InboundFollow, IntakeService},
+    intake::{IdentifiedFollow, InboundCreate, InboundFollow, IntakeService},
     note::{DependOnNoteService, NoteService},
     producer::{DependOnProducerService, ProducerService},
 };
@@ -29,7 +36,7 @@ use kernel::{
 };
 use nitinol::{
     contract::{Codec, Event},
-    eventsource::{AskError, ExecError, system::EventSourceSystem},
+    eventsource::{AskError, ExecError, ProjectorHandle, system::EventSourceSystem},
     persistence::{
         LoadQuery, LoadedEvent,
         provider::{PersistenceProvider, Store},
@@ -52,16 +59,26 @@ const FOLLOWER: &str = "https://remote.example/actor";
 const FOLLOWER_INBOX: &str = "https://remote.example/inbox";
 const FOLLOWER_KEY: &str = "https://remote.example/actor#main-key";
 const FOLLOW_ID: &str = "https://remote.example/follows/1";
+const OTHER: &str = "https://other.example/actor";
+const OTHER_INBOX: &str = "https://other.example/inbox";
+const OTHER_KEY: &str = "https://other.example/actor#main-key";
+const OTHER_FOLLOW_ID: &str = "https://other.example/follows/1";
+const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 
-/// How long the Accept delivery, which runs in the background, may take to
-/// record what happened to an Accept.
+/// How long, in virtual time, the Accept delivery, which runs in the
+/// background, may take to record what happened to an Accept.
 const REACTION_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How often a wait below looks again, in virtual time.
+const POLL: Duration = Duration::from_millis(20);
+
+/// Short enough for a test to outwait, long enough that the commands of one
+/// step all reach the same activation.
+const SHORT_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 
 fn unexpected<C: Error + Send + Sync + 'static>(report: Report<C>) -> Box<dyn Error> {
     format!("{report:?}").into()
 }
-
-// ------------------------------------------------------------------ fakes ----
 
 struct FakeLocal(LocalActor);
 
@@ -71,8 +88,11 @@ impl LocalActorProvider for FakeLocal {
     }
 }
 
+/// Answers `outcome` for every actor but the ones in `others`, which it
+/// resolves to their own documents.
 struct FakeResolver {
     outcome: Result<RemoteActor, KernelError>,
+    others: Vec<(String, RemoteActor)>,
     requested: Mutex<Vec<String>>,
 }
 
@@ -82,7 +102,10 @@ impl RemoteActorResolver for FakeResolver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(id.as_str().to_owned());
-        self.outcome.clone().map_err(Report::new)
+        match self.others.iter().find(|(other, _)| other == id.as_str()) {
+            Some((_, actor)) => Ok(actor.clone()),
+            None => self.outcome.clone().map_err(Report::new),
+        }
     }
 }
 
@@ -185,6 +208,7 @@ impl Fakes {
             local: FakeLocal(local),
             resolver: FakeResolver {
                 outcome: resolved,
+                others: Vec::new(),
                 requested: Mutex::new(Vec::new()),
             },
             delivery: FakeDelivery {
@@ -198,6 +222,24 @@ impl Fakes {
 
     async fn working() -> TestResult<Self> {
         Self::new(Ok(follower()?), Ok(())).await
+    }
+
+    /// Working fakes whose aggregates and reaction stop after
+    /// [`SHORT_IDLE_TIMEOUT`] without work, and whose resolver also knows
+    /// the actor of the other service, [`OTHER`].
+    async fn stopping_when_idle() -> TestResult<Self> {
+        let processes = ProcessSystem::builder()
+            .with_default_idle_timeout(SHORT_IDLE_TIMEOUT)
+            .build()
+            .await;
+        let mut fakes =
+            Self::on_processes(processes, InMemoryStore::default(), Ok(follower()?), Ok(()))
+                .await?;
+        fakes
+            .resolver
+            .others
+            .push((OTHER.to_owned(), other_service()?));
+        Ok(fakes)
     }
 
     fn requested(&self) -> Vec<String> {
@@ -247,12 +289,12 @@ impl Fakes {
                     format!("{count} events not recorded within {REACTION_DEADLINE:?}").into(),
                 );
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(POLL).await;
         }
     }
 
     /// Starts the Accept delivery over these fakes' events.
-    async fn react(self: &Arc<Self>) {
+    async fn react(self: &Arc<Self>) -> ProjectorHandle {
         let module = Arc::clone(self);
         self.system
             .projector_props(accept_delivery_projection(), move || {
@@ -261,7 +303,28 @@ impl Fakes {
             .with_event::<ProducerEvent>()
             .catchup_from_global()
             .spawn()
-            .await;
+            .await
+    }
+
+    /// Records the federation of `actor` whose Follow `follow` came from the
+    /// service with `inbox`.
+    async fn federate(&self, actor: &str, inbox: &str, follow: &str) -> TestResult {
+        self.accept_federation(federation_of(actor, inbox, follow)?)
+            .await
+            .map_err(unexpected)
+    }
+
+    /// Identifies the public Create `n` of `actor`'s Note `n`, signed under
+    /// `key_id`, and accepts it as received at a time the test chose.
+    async fn post_create(&self, actor: &str, key_id: &str, n: u32) -> TestResult {
+        let identified = self
+            .identify_create(public_create(actor, n)?, key_id)
+            .await
+            .map_err(unexpected)?;
+        let received_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        self.accept_create(identified, received_at)
+            .await
+            .map_err(unexpected)
     }
 }
 
@@ -273,6 +336,39 @@ fn follower() -> TestResult<RemoteActor> {
         PublicKey::new(FOLLOWER_KEY, FOLLOWER, "follower pem"),
     )
     .map_err(unexpected)
+}
+
+/// The actor of a second service, as its document reads.
+fn other_service() -> TestResult<RemoteActor> {
+    RemoteActor::new(
+        &ActorId::parse(OTHER).map_err(unexpected)?,
+        OTHER,
+        OTHER_INBOX,
+        PublicKey::new(OTHER_KEY, OTHER, "other pem"),
+    )
+    .map_err(unexpected)
+}
+
+/// The id of `actor`'s Note `n`, on the actor's origin.
+fn note_id(actor: &str, n: u32) -> TestResult<String> {
+    let mut id = Url::parse(actor)?;
+    id.set_path(&format!("/notes/{n}"));
+    Ok(id.into())
+}
+
+/// `actor`'s public Create `n` of its own Note `n`, addressed to the local
+/// actor's host.
+fn public_create(actor: &str, n: u32) -> TestResult<InboundCreate> {
+    let note = note_id(actor, n)?;
+    Ok(InboundCreate {
+        id: format!("{note}/create"),
+        actor: actor.to_owned(),
+        note,
+        attributed_to: actor.to_owned(),
+        audience: vec![PUBLIC.to_owned()],
+        raw: "{}".to_owned(),
+        host: Some(LOCAL_HOST.to_owned()),
+    })
 }
 
 fn inbound() -> InboundFollow {
@@ -309,9 +405,7 @@ fn federation_of(actor: &str, inbox: &str, follow: &str) -> TestResult<AcceptFed
     })
 }
 
-// ---------------------------------------------------------- identifying ----
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn identified_follow_names_the_follower_and_the_actor_it_resolved_to() -> TestResult {
     // Given a Follow of the local actor from a resolvable follower.
     let fakes = Fakes::working().await?;
@@ -329,7 +423,7 @@ async fn identified_follow_names_the_follower_and_the_actor_it_resolved_to() -> 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn follow_rejected_before_resolving_never_reaches_the_remote_ports() -> TestResult {
     let cases: [(&str, Edit, ApplicationError); 6] = [
         (
@@ -386,7 +480,7 @@ async fn follow_rejected_before_resolving_never_reaches_the_remote_ports() -> Te
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn object_and_host_checks_come_before_the_actor_url_check() -> TestResult {
     let cases: [(&str, Edit); 2] = [
         ("object", |f| {
@@ -410,7 +504,7 @@ async fn object_and_host_checks_come_before_the_actor_url_check() -> TestResult 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn key_id_of_another_key_is_untrusted_after_resolving() -> TestResult {
     // Given a follower whose published key is not the claimed one.
     let fakes = Fakes::working().await?;
@@ -431,7 +525,7 @@ async fn key_id_of_another_key_is_untrusted_after_resolving() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resolver_failures_keep_their_class() -> TestResult {
     for (failure, expected) in [
         (
@@ -458,9 +552,7 @@ async fn resolver_failures_keep_their_class() -> TestResult {
     Ok(())
 }
 
-// -------------------------------------------------------------- recording ----
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn accepted_follow_records_the_federation_without_delivering_anything() -> TestResult {
     // Given an identified Follow.
     let fakes = Fakes::working().await?;
@@ -491,7 +583,7 @@ async fn accepted_follow_records_the_federation_without_delivering_anything() ->
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn note_whose_first_write_collides_is_known_and_recorded_once() -> TestResult {
     // Given three systems over one store, two of which activated the Note
     // before the first one recorded it.
@@ -528,44 +620,92 @@ async fn note_whose_first_write_collides_is_known_and_recorded_once() -> TestRes
     Ok(())
 }
 
-// ----------------------------------------------------------- idle timeout ----
-
-/// Short enough for a test to outwait, long enough that the commands of one
-/// step all reach the same activation.
-const SHORT_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
-
-/// Waits until the producer `actor` belongs to has stopped on its idle
-/// timeout: a query sent to it then reaches no activation.
+/// Waits until the aggregate `reached` dispatches to has stopped on its idle
+/// timeout. `reached` sends it something that changes nothing and answers
+/// whether that reached a running activation.
 ///
-/// Every query that does reach it restarts its idle timer, so probing faster
-/// than the timeout would keep it alive; the probes are spaced twice the
-/// timeout apart. The probe that sees the stop drops the stopped activation
-/// from the system, as any dispatch that fails to reach one does.
-async fn wait_until_producer_stopped(fakes: &Fakes, actor: &str) -> TestResult {
-    let id = Producer::aggregate_id(&ActorId::parse(actor).map_err(unexpected)?);
+/// Every dispatch that reaches the aggregate restarts its idle timer, so
+/// probing faster than the timeout would keep it alive; the probes are spaced
+/// twice the timeout apart. The probe that sees the stop drops the stopped
+/// activation from the system, as any dispatch that fails to reach one does.
+async fn wait_until_stopped(
+    what: &str,
+    mut reached: impl AsyncFnMut() -> TestResult<bool>,
+) -> TestResult {
     let deadline = tokio::time::Instant::now() + REACTION_DEADLINE;
     loop {
         tokio::time::sleep(SHORT_IDLE_TIMEOUT * 2).await;
+        if !reached().await? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("{what} did not stop within {REACTION_DEADLINE:?}").into());
+        }
+    }
+}
+
+/// Waits until the producer `actor` belongs to has stopped on its idle
+/// timeout: a query sent to it then reaches no activation.
+async fn wait_until_producer_stopped(fakes: &Fakes, actor: &str) -> TestResult {
+    let id = Producer::aggregate_id(&ActorId::parse(actor).map_err(unexpected)?);
+    wait_until_stopped(&format!("the producer of {actor}"), async || {
         match fakes
             .system
             .aggregate_proxy::<Producer>(id.clone())
             .exec(IsAccepted)
             .await
         {
-            Err(ExecError::Send(_)) => return Ok(()),
-            Ok(_) if tokio::time::Instant::now() < deadline => {}
-            Ok(_) => {
-                return Err(format!(
-                    "the producer of {actor} did not stop within {REACTION_DEADLINE:?}"
-                )
-                .into());
-            }
-            Err(error) => return Err(format!("probing {actor}: {error:?}").into()),
+            Ok(_) => Ok(true),
+            Err(ExecError::Send(_)) => Ok(false),
+            Err(error) => Err(format!("probing the producer of {actor}: {error:?}").into()),
         }
-    }
+    })
+    .await
 }
 
-#[tokio::test]
+/// Waits until the aggregate of `actor`'s already recorded Note `n` has
+/// stopped. The probe receives the Note again, which a Note that has arrived
+/// answers without an event.
+async fn wait_until_note_stopped(fakes: &Fakes, actor: &str, n: u32) -> TestResult {
+    let note = ActivityId::parse(note_id(actor, n)?).map_err(unexpected)?;
+    let probe = ReceiveNote {
+        activity: ActivityId::parse(format!("{}/probe", note.as_str())).map_err(unexpected)?,
+        note: note.clone(),
+        author: ActorId::parse(actor).map_err(unexpected)?,
+        producer: "probe".to_owned(),
+        received_at: SystemTime::UNIX_EPOCH,
+        raw: "{}".to_owned(),
+    };
+    wait_until_stopped(&format!("the Note {}", note.as_str()), async || match fakes
+        .system
+        .aggregate_proxy::<Note>(Note::aggregate_id(&note))
+        .ask(probe.clone())
+        .await
+    {
+        Ok(()) => Ok(true),
+        Err(AskError::Send(_)) => Ok(false),
+        Err(error) => Err(format!("probing the Note: {error:?}").into()),
+    })
+    .await
+}
+
+/// Waits until no projector runs for the Accept delivery `reaction`. Asking
+/// the handle does not reach the projector, so polling it keeps nothing
+/// alive.
+async fn wait_until_reaction_stopped(reaction: &ProjectorHandle) -> TestResult {
+    let deadline = tokio::time::Instant::now() + REACTION_DEADLINE;
+    while reaction.is_active().await {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(
+                format!("the Accept delivery did not stop within {REACTION_DEADLINE:?}").into(),
+            );
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn producer_stopped_on_its_idle_timeout_still_answers_that_it_is_accepted() -> TestResult {
     // Given two accepted services on a system whose aggregates stop when idle,
     // and the second one, accepted last, seen to have stopped: the first one,
@@ -604,13 +744,11 @@ async fn producer_stopped_on_its_idle_timeout_still_answers_that_it_is_accepted(
     Ok(())
 }
 
-// ------------------------------------------------------------ the reaction ----
-
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reaction_delivers_the_accept_to_the_follower_inbox_and_records_it() -> TestResult {
     // Given the Accept delivery running over a federation just recorded.
     let fakes = Arc::new(Fakes::working().await?);
-    fakes.react().await;
+    let _reaction = fakes.react().await;
     let identified = identify(&fakes, inbound()).await?;
     fakes
         .accept_follow(identified.clone())
@@ -641,11 +779,11 @@ async fn reaction_delivers_the_accept_to_the_follower_inbox_and_records_it() -> 
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reaction_records_a_failed_delivery_and_goes_on_with_the_next_federation() -> TestResult {
     // Given the Accept delivery running, with every inbox failing.
     let fakes = Arc::new(Fakes::new(Ok(follower()?), Err(KernelError::RemoteFailure)).await?);
-    fakes.react().await;
+    let _reaction = fakes.react().await;
 
     // When two services' federations are recorded.
     for (actor, inbox, follow) in [
@@ -683,5 +821,111 @@ async fn reaction_records_a_failed_delivery_and_goes_on_with_the_next_federation
         ]
     );
     assert_eq!(fakes.delivered().len(), 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn note_received_again_after_its_aggregate_stopped_adds_no_event() -> TestResult {
+    // Given two recorded Notes of an accepted service, the later one seen to
+    // have stopped: the earlier one, idle for longer, has stopped too, and
+    // nothing has dispatched to it since.
+    let fakes = Fakes::stopping_when_idle().await?;
+    fakes.federate(FOLLOWER, FOLLOWER_INBOX, FOLLOW_ID).await?;
+    fakes.post_create(FOLLOWER, FOLLOWER_KEY, 1).await?;
+    fakes.post_create(FOLLOWER, FOLLOWER_KEY, 2).await?;
+    assert_eq!(
+        fakes.recorded::<NoteEvent>().await?.len(),
+        2,
+        "Notes precondition"
+    );
+    wait_until_note_stopped(&fakes, FOLLOWER, 2).await?;
+
+    // When both Creates arrive again.
+    let first_again = fakes.post_create(FOLLOWER, FOLLOWER_KEY, 1).await;
+    let second_again = fakes.post_create(FOLLOWER, FOLLOWER_KEY, 2).await;
+
+    // Then each is accepted, and each Note is still recorded once.
+    first_again.map_err(|error| format!("the Note left stopped: {error}"))?;
+    second_again.map_err(|error| format!("the Note seen stopped: {error}"))?;
+    let notes: Vec<String> = fakes
+        .recorded::<NoteEvent>()
+        .await?
+        .into_iter()
+        .map(|event| match event {
+            NoteEvent::Received { note, .. } => note.as_str().to_owned(),
+        })
+        .collect();
+    assert_eq!(notes, [note_id(FOLLOWER, 1)?, note_id(FOLLOWER, 2)?]);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_from_a_service_whose_producer_stopped_is_accepted() -> TestResult {
+    // Given two services whose federations were accepted, the second one's
+    // producer seen to have stopped: the first one's, idle for longer, has
+    // stopped too, and nothing has dispatched to it since.
+    let fakes = Fakes::stopping_when_idle().await?;
+    fakes.federate(FOLLOWER, FOLLOWER_INBOX, FOLLOW_ID).await?;
+    fakes.federate(OTHER, OTHER_INBOX, OTHER_FOLLOW_ID).await?;
+    wait_until_producer_stopped(&fakes, OTHER).await?;
+
+    // When each service sends a public Create.
+    let from_first = fakes.post_create(FOLLOWER, FOLLOWER_KEY, 1).await;
+    let recorded_after_first = fakes.recorded::<NoteEvent>().await?.len();
+    let from_second = fakes.post_create(OTHER, OTHER_KEY, 1).await;
+
+    // Then both are accepted and recorded, as from services still accepted.
+    from_first.map_err(|error| format!("the producer left stopped: {error}"))?;
+    assert_eq!(recorded_after_first, 1);
+    from_second.map_err(|error| format!("the producer seen stopped: {error}"))?;
+    assert_eq!(fakes.recorded::<NoteEvent>().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_after_the_accept_delivery_stopped_gets_its_accept() -> TestResult {
+    // Given the Accept delivery seen to have stopped on its idle timeout
+    // after delivering the Accept of a first service.
+    let fakes = Arc::new(Fakes::stopping_when_idle().await?);
+    let reaction = fakes.react().await;
+    fakes.federate(FOLLOWER, FOLLOWER_INBOX, FOLLOW_ID).await?;
+    fakes.wait_for_recorded::<ProducerEvent>(2).await?;
+    wait_until_reaction_stopped(&reaction).await?;
+
+    // When a second service's federation is recorded.
+    fakes.federate(OTHER, OTHER_INBOX, OTHER_FOLLOW_ID).await?;
+
+    // Then that service gets the Accept of its Follow, and the service
+    // answered before the stop gets no second one.
+    fakes.wait_for_recorded::<ProducerEvent>(4).await?;
+    let delivered = fakes.delivered();
+    let to = |inbox: &str| {
+        delivered
+            .iter()
+            .filter(|(to, _)| to == inbox)
+            .map(|(_, accept)| accept.object().id().as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(to(OTHER_INBOX), [OTHER_FOLLOW_ID]);
+    assert_eq!(to(FOLLOWER_INBOX), [FOLLOW_ID]);
+    reaction.stop().await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_accept_delivery_while_it_is_stopped_returns() -> TestResult {
+    // Given the Accept delivery seen to have stopped on its idle timeout.
+    let fakes = Arc::new(Fakes::stopping_when_idle().await?);
+    let reaction = fakes.react().await;
+    wait_until_reaction_stopped(&reaction).await?;
+
+    // When it is asked to stop.
+    let stopped = tokio::time::timeout(REACTION_DEADLINE, reaction.stop()).await;
+
+    // Then the stop returns.
+    assert!(
+        stopped.is_ok(),
+        "stopping did not return within {REACTION_DEADLINE:?}"
+    );
     Ok(())
 }

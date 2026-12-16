@@ -1,7 +1,7 @@
 //! `POST /inbox` (Follow and Create) and `GET /actor`.
 //!
 //! The local application runs in-process, assembled the way `main` assembles
-//! it: over PostgreSQL (a database of its own per test, see
+//! it: over PostgreSQL (a schema of its own per test, see
 //! `support::postgres`), with the Accept delivery saving its position in
 //! PostgreSQL transactions. The remote service is a real HTTP server on
 //! a loopback port, because the application resolves actors and delivers
@@ -9,20 +9,16 @@
 //! federation, after the Follow has been answered, so tests wait for it with a
 //! deadline.
 //!
-//! Test names carry the issue's check numbers: `f01_`..`f12_` are the base
-//! commit's Follow checks, `r01_`..`r09_` and `n01_`..`n09_` are this issue's
-//! checks for Follow and Create. `order_` tests pin which answer wins when one
-//! request trips several checks.
+//! The application's clock reads a fixed time (`support::clock`), and every
+//! request is dated that time unless a test dates it otherwise, so whether a
+//! `Date` is inside the window depends on what the test wrote and not on how
+//! long the test takes.
+//!
+//! `order_` tests pin which answer wins when one request trips several checks.
 
 mod support;
 
-use std::{
-    collections::BTreeSet,
-    error::Error,
-    ops::Deref,
-    sync::LazyLock,
-    time::{Duration, SystemTime},
-};
+use std::{collections::BTreeSet, error::Error, ops::Deref, sync::LazyLock, time::Duration};
 
 use application::eventsource::DependOnEventSourceSystem;
 use axum::{
@@ -37,9 +33,11 @@ use http_msgsign_draft::{
     errors::VerificationError,
     sign::{VerifierKey, headers::SignatureInput},
 };
+use kernel::note::NoteEvent;
 use nitinol::{
+    contract::{Codec, Event},
     eventsource::{Shutdown, system::EventSourceSystem},
-    sqlx::PostgresStore,
+    sqlx::{PostgresStore, sqlx},
 };
 use rsa::{
     RsaPublicKey,
@@ -59,6 +57,7 @@ use support::{
         LOCAL_ACTOR, LOCAL_HOST, PUBLIC, PUBLIC_BARE, PUBLIC_COMPACT, addressed, create, create_by,
         follow, note, note_by,
     },
+    clock::{FixedClock, test_now},
     peer::{
         ActorReply, Peer, actor_document, padded_json, peer_serving, peer_with_broken_public_key,
         spawn_peer, unresponsive_peer, valid_peer,
@@ -84,8 +83,6 @@ const NOTE: &str = "shuttlepub.note.v1";
 static LOCAL_KEY: LazyLock<Result<driver::keys::DevelopmentKey, String>> = LazyLock::new(|| {
     driver::keys::DevelopmentKey::generate().map_err(|error| format!("{error:?}"))
 });
-
-// ------------------------------------------------------- local application ----
 
 /// The router of an application assembled the way `main` does. Dereferences
 /// to the router, so a test sends requests to it directly; the database is
@@ -137,7 +134,8 @@ impl LocalApp {
 }
 
 /// Assembles the application the way `main` does, reading the settings from
-/// `vars` instead of the process environment, and starts the Accept delivery.
+/// `vars` instead of the process environment and the time from a clock fixed
+/// at [`test_now`], and starts the Accept delivery.
 async fn local_app(vars: &[(&str, &str)]) -> Result<LocalApp, String> {
     let config = driver::config::Config::from_lookup(|name: &str| {
         vars.iter()
@@ -156,7 +154,8 @@ async fn local_app(vars: &[(&str, &str)]) -> Result<LocalApp, String> {
     let system = server::database::event_source_system(pool.clone(), TEST_IDLE_TIMEOUT)
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let handler = Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?;
+    let handler = Handler::with_clock(config, key, system, FixedClock(test_now()))
+        .map_err(|error| format!("{error:?}"))?;
     let app = AppModule::new(handler);
     let reaction = delivery::spawn_accept_delivery(&app, PoolTransactions::new(pool)).await;
     let system = app.event_source_system().clone();
@@ -204,8 +203,6 @@ async fn get_actor(app: &Router) -> Result<(StatusCode, HeaderMap, Value), Box<d
     let body = response.into_body().collect().await?.to_bytes();
     Ok((status, headers, serde_json::from_slice(&body)?))
 }
-
-// ---------------------------------------------------------------- requests ----
 
 async fn post_inbox(app: &Router, request: InboxRequest) -> Result<StatusCode, Box<dyn Error>> {
     let mut http = Request::post("/inbox").body(Body::from(request.body))?;
@@ -312,8 +309,6 @@ async fn signed_create(peer: &Peer, n: u32) -> Result<InboxRequest, Box<dyn Erro
     signed(peer, &create(peer, n, &note(peer, n))).await
 }
 
-// ------------------------------------------------------------------ GET /actor ----
-
 #[tokio::test]
 async fn actor_document_is_served_as_activity_json_without_a_signature() -> TestResult {
     // Given an application configured with a local actor.
@@ -344,8 +339,6 @@ async fn actor_document_is_served_as_activity_json_without_a_signature() -> Test
     RsaPublicKey::from_public_key_pem(pem)?;
     app.close().await
 }
-
-// --------------------------------------------------------- /inbox methods ----
 
 const NON_POST_METHODS: [Method; 2] = [Method::GET, Method::PUT];
 
@@ -389,10 +382,8 @@ async fn inbox_refuses_signed_follow_sent_with_another_method_without_contacting
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F1 ----
-
 #[tokio::test]
-async fn f01_signed_follow_is_answered_202_and_an_accept_reaches_the_remote_inbox() -> TestResult {
+async fn signed_follow_is_answered_202_and_an_accept_reaches_the_remote_inbox() -> TestResult {
     // Given a remote actor allowed by SHUTTLEPUB_REMOTE_ORIGINS.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -415,7 +406,7 @@ async fn f01_signed_follow_is_answered_202_and_an_accept_reaches_the_remote_inbo
 }
 
 #[tokio::test]
-async fn f01_delivered_accept_is_signed_by_the_published_local_key() -> TestResult {
+async fn delivered_accept_is_signed_by_the_published_local_key() -> TestResult {
     // Given a remote actor and the local actor's published public key.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -470,7 +461,7 @@ async fn f01_delivered_accept_is_signed_by_the_published_local_key() -> TestResu
 }
 
 #[tokio::test]
-async fn f01_each_follow_is_answered_with_its_own_accept_id() -> TestResult {
+async fn each_follow_is_answered_with_its_own_accept_id() -> TestResult {
     // Given two different Follows from the same remote actor.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -502,10 +493,8 @@ async fn f01_each_follow_is_answered_with_its_own_accept_id() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F2 ----
-
 #[tokio::test]
-async fn f02_body_over_256_kib_is_rejected_with_413() -> TestResult {
+async fn body_over_256_kib_is_rejected_with_413() -> TestResult {
     // Given an otherwise valid signed Follow one byte over the limit.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -522,7 +511,7 @@ async fn f02_body_over_256_kib_is_rejected_with_413() -> TestResult {
 }
 
 #[tokio::test]
-async fn f02_body_of_exactly_256_kib_is_still_accepted() -> TestResult {
+async fn body_of_exactly_256_kib_is_still_accepted() -> TestResult {
     // Given a valid signed Follow padded to exactly the limit.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -538,10 +527,8 @@ async fn f02_body_of_exactly_256_kib_is_still_accepted() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F3 ----
-
 #[tokio::test]
-async fn f03_body_that_is_not_a_follow_is_rejected_with_400() -> TestResult {
+async fn body_that_is_not_a_follow_is_rejected_with_400() -> TestResult {
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
     let mut wrong_type = follow(&peer, 1);
@@ -571,7 +558,7 @@ async fn f03_body_that_is_not_a_follow_is_rejected_with_400() -> TestResult {
 }
 
 #[tokio::test]
-async fn f03_follow_id_that_is_not_a_url_is_rejected_with_400() -> TestResult {
+async fn follow_id_that_is_not_a_url_is_rejected_with_400() -> TestResult {
     // Given a signed Follow whose id is not a URL.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -588,7 +575,7 @@ async fn f03_follow_id_that_is_not_a_url_is_rejected_with_400() -> TestResult {
 }
 
 #[tokio::test]
-async fn f03_follow_actor_that_is_not_a_url_is_rejected_with_400() -> TestResult {
+async fn follow_actor_that_is_not_a_url_is_rejected_with_400() -> TestResult {
     // Given a signed Follow whose actor is not a URL.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -605,10 +592,8 @@ async fn f03_follow_actor_that_is_not_a_url_is_rejected_with_400() -> TestResult
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F4 ----
-
 #[tokio::test]
-async fn f04_missing_signature_header_is_rejected_with_401() -> TestResult {
+async fn missing_signature_header_is_rejected_with_401() -> TestResult {
     // Given a valid Follow without a Signature header.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -625,7 +610,7 @@ async fn f04_missing_signature_header_is_rejected_with_401() -> TestResult {
 }
 
 #[tokio::test]
-async fn f04_malformed_signature_header_is_rejected_with_401() -> TestResult {
+async fn malformed_signature_header_is_rejected_with_401() -> TestResult {
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
     let valid = signed(&peer, &follow(&peer, 1)).await?;
@@ -679,7 +664,7 @@ async fn f04_malformed_signature_header_is_rejected_with_401() -> TestResult {
 }
 
 #[tokio::test]
-async fn f04_signature_that_does_not_match_is_rejected_with_401() -> TestResult {
+async fn signature_that_does_not_match_is_rejected_with_401() -> TestResult {
     // Given a Follow whose signature bytes were altered.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -695,7 +680,7 @@ async fn f04_signature_that_does_not_match_is_rejected_with_401() -> TestResult 
 }
 
 #[tokio::test]
-async fn f04_body_changed_after_signing_is_rejected_with_401() -> TestResult {
+async fn body_changed_after_signing_is_rejected_with_401() -> TestResult {
     // Given the signature of one Follow sent with the body of another valid Follow.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -711,10 +696,8 @@ async fn f04_body_changed_after_signing_is_rejected_with_401() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F5 ----
-
 #[tokio::test]
-async fn f05_signature_must_cover_all_five_required_components() -> TestResult {
+async fn signature_must_cover_all_five_required_components() -> TestResult {
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
     let body = serde_json::to_vec(&follow(&peer, 1))?;
@@ -739,10 +722,8 @@ async fn f05_signature_must_cover_all_five_required_components() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F6 ----
-
 #[tokio::test]
-async fn f06_unparseable_date_is_rejected_with_401() -> TestResult {
+async fn unparseable_date_is_rejected_with_401() -> TestResult {
     // Given a genuine signature over a Date that is not an HTTP date.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -762,16 +743,14 @@ async fn f06_unparseable_date_is_rejected_with_401() -> TestResult {
 }
 
 #[tokio::test]
-async fn f06_date_more_than_300_seconds_away_is_rejected_with_401() -> TestResult {
+async fn date_more_than_300_seconds_from_the_receiver_clock_is_rejected_with_401() -> TestResult {
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
-    let now = SystemTime::now();
-    // 310 rather than 301 seconds: HTTP dates have one-second resolution and
-    // the request is checked slightly after it is signed.
     let skew = Duration::from_secs(310);
-    let past = now.checked_sub(skew).ok_or("clock before epoch")?;
-    for (label, at) in [("future", now + skew), ("past", past)] {
-        // Given a genuine signature over a Date outside the window.
+    let behind = test_now().checked_sub(skew).ok_or("clock before epoch")?;
+    for (label, at) in [("ahead", test_now() + skew), ("behind", behind)] {
+        // Given a genuine signature over a Date 310 seconds `label` the time
+        // the application's clock reads.
         let signing = Signing::for_peer(&peer).dated(at);
         let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
@@ -786,14 +765,15 @@ async fn f06_date_more_than_300_seconds_away_is_rejected_with_401() -> TestResul
 }
 
 #[tokio::test]
-async fn f06_date_within_300_seconds_is_accepted_in_both_directions() -> TestResult {
+async fn date_within_300_seconds_of_the_receiver_clock_is_accepted_in_both_directions() -> TestResult
+{
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
-    let now = SystemTime::now();
     let skew = Duration::from_secs(250);
-    let past = now.checked_sub(skew).ok_or("clock before epoch")?;
-    for (label, at) in [("future", now + skew), ("past", past)] {
-        // Given a genuine signature over a Date inside the window.
+    let behind = test_now().checked_sub(skew).ok_or("clock before epoch")?;
+    for (label, at) in [("ahead", test_now() + skew), ("behind", behind)] {
+        // Given a genuine signature over a Date 250 seconds `label` the time
+        // the application's clock reads.
         let signing = Signing::for_peer(&peer).dated(at);
         let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
@@ -807,7 +787,86 @@ async fn f06_date_within_300_seconds_is_accepted_in_both_directions() -> TestRes
 }
 
 #[tokio::test]
-async fn f06_missing_date_is_rejected_with_401() -> TestResult {
+async fn follow_dated_past_the_window_is_rejected_however_long_after_signing_it_is_sent()
+-> TestResult {
+    // Given a Follow signed over a Date 310 seconds ahead of the time the
+    // receiver's clock reads, before the receiver exists.
+    let peer = valid_peer().await?;
+    let signing = Signing::for_peer(&peer).dated(test_now() + Duration::from_secs(310));
+    let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
+
+    // When it is sent only once the receiver has been assembled, migrated
+    // and started, however long that took. The receiver's clock reads the
+    // same time whenever it is read, so time passing in between, ten seconds
+    // or more, brings no Date closer to it.
+    let app = app_for(&peer).await?;
+    let status = post_inbox(&app, request).await?;
+
+    // Then it is unauthorized.
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(app.recorded_nothing().await?, "something was recorded");
+    assert_nothing_delivered(&peer)?;
+    app.close().await
+}
+
+#[tokio::test]
+async fn delivered_accept_is_dated_by_the_application_clock() -> TestResult {
+    // Given an application whose clock reads `test_now`.
+    let peer = valid_peer().await?;
+    let app = app_for(&peer).await?;
+
+    // When a signed Follow is accepted and its Accept delivered.
+    let status = post_inbox(&app, signed(&peer, &follow(&peer, 1)).await?).await?;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    peer.wait_for_deliveries(1).await?;
+
+    // Then the Accept is dated the time that clock reads.
+    let delivery = peer
+        .deliveries()?
+        .into_iter()
+        .next()
+        .ok_or("Accept was not delivered")?;
+    assert_eq!(
+        delivery.headers[header::DATE].to_str()?,
+        httpdate::fmt_http_date(test_now())
+    );
+    app.close().await
+}
+
+#[tokio::test]
+async fn received_note_is_recorded_at_the_time_the_application_clock_reads() -> TestResult {
+    // Given an application whose clock reads `test_now`, and a service whose
+    // federation it accepted.
+    let peer = valid_peer().await?;
+    let app = accepted_app(&peer).await?;
+
+    // When the service posts a public Create.
+    let status = post_inbox(&app, signed_create(&peer, 1).await?).await?;
+
+    // Then the Note is recorded as received at the time that clock reads.
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let pool = app.database.connect().await?;
+    let payloads: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT payload FROM nitinol_journal WHERE event_type LIKE $1")
+            .bind(format!("{NOTE}.%"))
+            .fetch_all(&pool)
+            .await?;
+    let received_at = payloads
+        .iter()
+        .map(|payload| {
+            <<NoteEvent as Event>::Codec as Codec<NoteEvent>>::decode(payload).map(|event| {
+                match event {
+                    NoteEvent::Received { received_at, .. } => received_at,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(received_at, [test_now()]);
+    app.close().await
+}
+
+#[tokio::test]
+async fn missing_date_is_rejected_with_401() -> TestResult {
     // Given a signature whose Date header was removed, from an actor whose
     // public key is unreadable: only a Date check that runs before the key is
     // parsed answers 401 here (a skipped Date check would surface as 502).
@@ -825,10 +884,8 @@ async fn f06_missing_date_is_rejected_with_401() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F7 ----
-
 #[tokio::test]
-async fn f07_algorithm_other_than_rsa_sha256_is_rejected_with_401() -> TestResult {
+async fn algorithm_other_than_rsa_sha256_is_rejected_with_401() -> TestResult {
     // Given a genuine RSA signature that declares another algorithm.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -847,10 +904,8 @@ async fn f07_algorithm_other_than_rsa_sha256_is_rejected_with_401() -> TestResul
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F8 ----
-
 #[tokio::test]
-async fn f08_key_id_other_than_the_actor_public_key_id_is_rejected_with_401() -> TestResult {
+async fn key_id_other_than_the_actor_public_key_id_is_rejected_with_401() -> TestResult {
     // Given a signature by the actor's real key under a different keyId.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -869,10 +924,8 @@ async fn f08_key_id_other_than_the_actor_public_key_id_is_rejected_with_401() ->
     app.close().await
 }
 
-// ------------------------------------------------------------------------ F9 ----
-
 #[tokio::test]
-async fn f09_fetched_actor_with_another_id_is_rejected_with_401() -> TestResult {
+async fn fetched_actor_with_another_id_is_rejected_with_401() -> TestResult {
     // Given an actor document that names another actor (consistently with its key owner).
     let peer = peer_serving(|origin, document| {
         let other = format!("{origin}/someone-else");
@@ -892,7 +945,7 @@ async fn f09_fetched_actor_with_another_id_is_rejected_with_401() -> TestResult 
 }
 
 #[tokio::test]
-async fn f09_public_key_owned_by_another_actor_is_rejected_with_401() -> TestResult {
+async fn public_key_owned_by_another_actor_is_rejected_with_401() -> TestResult {
     // Given an actor document whose public key is owned by someone else.
     let peer = peer_serving(|origin, document| {
         document["publicKey"]["owner"] = json!(format!("{origin}/someone-else"));
@@ -909,10 +962,8 @@ async fn f09_public_key_owned_by_another_actor_is_rejected_with_401() -> TestRes
     app.close().await
 }
 
-// ----------------------------------------------------------------------- F10 ----
-
 #[tokio::test]
-async fn f10_follow_of_another_object_is_rejected_with_401() -> TestResult {
+async fn follow_of_another_object_is_rejected_with_401() -> TestResult {
     // Given a signed Follow of an actor other than the local one.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -929,7 +980,7 @@ async fn f10_follow_of_another_object_is_rejected_with_401() -> TestResult {
 }
 
 #[tokio::test]
-async fn f10_host_other_than_the_local_actor_host_is_rejected_with_401() -> TestResult {
+async fn host_other_than_the_local_actor_host_is_rejected_with_401() -> TestResult {
     // Given a Follow signed for a different Host.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -949,7 +1000,7 @@ async fn f10_host_other_than_the_local_actor_host_is_rejected_with_401() -> Test
 }
 
 #[tokio::test]
-async fn f10_host_comparison_includes_the_port() -> TestResult {
+async fn host_comparison_includes_the_port() -> TestResult {
     // Given a local actor on an explicit port.
     let peer = valid_peer().await?;
     let local = "https://local.example:8443/actor";
@@ -976,10 +1027,8 @@ async fn f10_host_comparison_includes_the_port() -> TestResult {
     app.close().await
 }
 
-// ----------------------------------------------------------------------- F11 ----
-
 #[tokio::test]
-async fn f11_actor_on_an_unlisted_origin_is_rejected_with_403() -> TestResult {
+async fn actor_on_an_unlisted_origin_is_rejected_with_403() -> TestResult {
     // Given an application that only allows another origin.
     let peer = valid_peer().await?;
     let app = local_app(&[(ACTOR_ENV, LOCAL_ACTOR), (ORIGINS_ENV, ELSEWHERE)]).await?;
@@ -995,7 +1044,7 @@ async fn f11_actor_on_an_unlisted_origin_is_rejected_with_403() -> TestResult {
 }
 
 #[tokio::test]
-async fn f11_actor_inbox_on_an_unlisted_origin_is_rejected_with_403() -> TestResult {
+async fn actor_inbox_on_an_unlisted_origin_is_rejected_with_403() -> TestResult {
     // Given an allowed actor whose inbox lives on an unlisted origin.
     let peer = peer_serving(|_, document| {
         document["inbox"] = json!(format!("{ELSEWHERE}/inbox"));
@@ -1013,7 +1062,7 @@ async fn f11_actor_inbox_on_an_unlisted_origin_is_rejected_with_403() -> TestRes
 }
 
 #[tokio::test]
-async fn f11_actor_with_a_non_http_scheme_is_rejected_with_403() -> TestResult {
+async fn actor_with_a_non_http_scheme_is_rejected_with_403() -> TestResult {
     // Given an actor URL whose scheme is not http/https, even though its
     // origin is listed.
     let peer = valid_peer().await?;
@@ -1032,7 +1081,7 @@ async fn f11_actor_with_a_non_http_scheme_is_rejected_with_403() -> TestResult {
 }
 
 #[tokio::test]
-async fn f11_actor_url_with_credentials_is_rejected_with_403() -> TestResult {
+async fn actor_url_with_credentials_is_rejected_with_403() -> TestResult {
     // Given an actor URL on the allowed origin that carries credentials.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -1050,7 +1099,7 @@ async fn f11_actor_url_with_credentials_is_rejected_with_403() -> TestResult {
 }
 
 #[tokio::test]
-async fn f11_actor_inbox_with_credentials_is_rejected_with_403() -> TestResult {
+async fn actor_inbox_with_credentials_is_rejected_with_403() -> TestResult {
     // Given an actor whose inbox URL carries credentials.
     let peer = peer_serving(|origin, document| {
         let authority = origin.trim_start_matches("http://");
@@ -1068,10 +1117,8 @@ async fn f11_actor_inbox_with_credentials_is_rejected_with_403() -> TestResult {
     app.close().await
 }
 
-// ----------------------------------------------------------------------- F12 ----
-
 #[tokio::test]
-async fn f12_actor_fetch_error_status_is_answered_502() -> TestResult {
+async fn actor_fetch_error_status_is_answered_502() -> TestResult {
     // Given a remote that fails to serve its actor.
     let peer = spawn_peer(
         |_| {
@@ -1096,7 +1143,7 @@ async fn f12_actor_fetch_error_status_is_answered_502() -> TestResult {
 }
 
 #[tokio::test]
-async fn f12_actor_document_over_256_kib_is_answered_502() -> TestResult {
+async fn actor_document_over_256_kib_is_answered_502() -> TestResult {
     // Given an otherwise valid actor document one byte over the limit.
     let peer = spawn_peer(
         |origin| ActorReply::padded(&actor_document(origin)?, BODY_LIMIT + 1),
@@ -1115,7 +1162,7 @@ async fn f12_actor_document_over_256_kib_is_answered_502() -> TestResult {
 }
 
 #[tokio::test]
-async fn f12_actor_document_of_exactly_256_kib_is_still_accepted() -> TestResult {
+async fn actor_document_of_exactly_256_kib_is_still_accepted() -> TestResult {
     // Given a valid actor document padded to exactly the limit.
     let peer = spawn_peer(
         |origin| ActorReply::padded(&actor_document(origin)?, BODY_LIMIT),
@@ -1133,7 +1180,7 @@ async fn f12_actor_document_of_exactly_256_kib_is_still_accepted() -> TestResult
 }
 
 #[tokio::test]
-async fn f12_unreadable_public_key_is_answered_502() -> TestResult {
+async fn unreadable_public_key_is_answered_502() -> TestResult {
     // Given an actor whose public key PEM cannot be read.
     let peer = peer_with_broken_public_key().await?;
     let app = app_for(&peer).await?;
@@ -1147,10 +1194,8 @@ async fn f12_unreadable_public_key_is_answered_502() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ R3 ----
-
 #[tokio::test]
-async fn r03_accept_rejected_by_the_remote_inbox_is_recorded_and_resent_for_the_same_follow()
+async fn accept_rejected_by_the_remote_inbox_is_recorded_and_resent_for_the_same_follow()
 -> TestResult {
     // Given a remote inbox that answers every Accept with an error status.
     let peer = spawn_peer(
@@ -1183,8 +1228,6 @@ async fn r03_accept_rejected_by_the_remote_inbox_is_recorded_and_resent_for_the_
     app.close().await
 }
 
-// ------------------------------------------------------------- remote client ----
-
 #[tokio::test]
 async fn actor_redirect_is_not_followed() -> TestResult {
     // Given a remote whose actor URL redirects to a valid actor document.
@@ -1211,8 +1254,6 @@ async fn actor_redirect_is_not_followed() -> TestResult {
     app.close().await
 }
 
-// ---------------------------------------------------------------- settings ----
-
 #[tokio::test]
 async fn remote_origins_are_comma_separated_and_empty_entries_are_ignored() -> TestResult {
     // Given the peer listed among empty entries and with a path that is not
@@ -1228,8 +1269,6 @@ async fn remote_origins_are_comma_separated_and_empty_entries_are_ignored() -> T
     assert_eq!(status, StatusCode::ACCEPTED);
     app.close().await
 }
-
-// ------------------------------------------------------------------- order ----
 
 #[tokio::test]
 async fn order_oversized_body_wins_over_missing_signature() -> TestResult {
@@ -1400,7 +1439,7 @@ async fn order_algorithm_check_wins_over_public_key_parsing() -> TestResult {
 async fn order_date_check_wins_over_public_key_parsing() -> TestResult {
     let peer = peer_with_broken_public_key().await?;
     let app = app_for(&peer).await?;
-    let signing = Signing::for_peer(&peer).dated(SystemTime::now() + Duration::from_secs(310));
+    let signing = Signing::for_peer(&peer).dated(test_now() + Duration::from_secs(310));
     let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
@@ -1418,10 +1457,8 @@ async fn order_public_key_parsing_wins_over_digest_check() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ R1 ----
-
 #[tokio::test]
-async fn r01_signed_follow_records_the_federation_and_then_the_delivered_accept() -> TestResult {
+async fn signed_follow_records_the_federation_and_then_the_delivered_accept() -> TestResult {
     // Given a remote actor allowed by SHUTTLEPUB_REMOTE_ORIGINS.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -1444,7 +1481,7 @@ async fn r01_signed_follow_records_the_federation_and_then_the_delivered_accept(
 }
 
 #[tokio::test]
-async fn r01_follow_is_answered_without_waiting_for_the_accept_delivery() -> TestResult {
+async fn follow_is_answered_without_waiting_for_the_accept_delivery() -> TestResult {
     // Given a remote whose inbox takes every Accept and does not answer it.
     let (peer, gate) = unresponsive_peer().await?;
     let app = app_for(&peer).await?;
@@ -1467,10 +1504,8 @@ async fn r01_follow_is_answered_without_waiting_for_the_accept_delivery() -> Tes
     app.close().await
 }
 
-// ------------------------------------------------------------------------ R2 ----
-
 #[tokio::test]
-async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() -> TestResult {
+async fn follow_refused_by_any_check_records_nothing_and_delivers_nothing() -> TestResult {
     let peer = valid_peer().await?;
     let body = serde_json::to_vec(&follow(&peer, 1))?;
     let mut not_a_follow = follow(&peer, 1);
@@ -1479,122 +1514,96 @@ async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() 
     other_object["object"] = json!("https://local.example/someone-else");
     let mut missing_signature = signed(&peer, &follow(&peer, 1)).await?;
     missing_signature.headers.remove("signature");
-    // A request dated relative to now is signed only once its application is
-    // up: the cases before it each build and remove an application, and the
-    // time that takes must not carry its Date back into the window.
-    enum Prepared {
-        Signed(InboxRequest),
-        DatedAheadOfSending(Duration),
-    }
     let cases = [
         (
-            "F2 body over the limit",
-            Prepared::Signed(
-                sign(
-                    padded_json(&follow(&peer, 1), BODY_LIMIT + 1)?,
-                    &Signing::for_peer(&peer),
-                )
-                .await?,
-            ),
+            "body over the limit",
+            sign(
+                padded_json(&follow(&peer, 1), BODY_LIMIT + 1)?,
+                &Signing::for_peer(&peer),
+            )
+            .await?,
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
-            "F3 not a Follow",
-            Prepared::Signed(signed(&peer, &not_a_follow).await?),
+            "not a Follow",
+            signed(&peer, &not_a_follow).await?,
             StatusCode::BAD_REQUEST,
         ),
+        ("no signature", missing_signature, StatusCode::UNAUTHORIZED),
         (
-            "F4 no signature",
-            Prepared::Signed(missing_signature),
+            "altered signature",
+            with_altered_signature(signed(&peer, &follow(&peer, 1)).await?)?,
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "F4 altered signature",
-            Prepared::Signed(with_altered_signature(
-                signed(&peer, &follow(&peer, 1)).await?,
-            )?),
+            "Date not covered",
+            sign(
+                body.clone(),
+                &Signing {
+                    covered: REQUIRED_COMPONENTS
+                        .into_iter()
+                        .filter(|component| *component != "date")
+                        .collect(),
+                    ..Signing::for_peer(&peer)
+                },
+            )
+            .await?,
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "F5 Date not covered",
-            Prepared::Signed(
-                sign(
-                    body.clone(),
-                    &Signing {
-                        covered: REQUIRED_COMPONENTS
-                            .into_iter()
-                            .filter(|component| *component != "date")
-                            .collect(),
-                        ..Signing::for_peer(&peer)
-                    },
-                )
-                .await?,
-            ),
+            "Date outside the window",
+            sign(
+                body.clone(),
+                &Signing::for_peer(&peer).dated(test_now() + Duration::from_secs(310)),
+            )
+            .await?,
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "F6 Date outside the window",
-            Prepared::DatedAheadOfSending(Duration::from_secs(310)),
+            "other algorithm",
+            sign(
+                body.clone(),
+                &Signing {
+                    algorithm: "hs2019",
+                    ..Signing::for_peer(&peer)
+                },
+            )
+            .await?,
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "F7 other algorithm",
-            Prepared::Signed(
-                sign(
-                    body.clone(),
-                    &Signing {
-                        algorithm: "hs2019",
-                        ..Signing::for_peer(&peer)
-                    },
-                )
-                .await?,
-            ),
+            "other keyId",
+            sign(
+                body.clone(),
+                &Signing {
+                    key_id: format!("{}#other-key", peer.actor_id()),
+                    ..Signing::for_peer(&peer)
+                },
+            )
+            .await?,
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "F8 other keyId",
-            Prepared::Signed(
-                sign(
-                    body.clone(),
-                    &Signing {
-                        key_id: format!("{}#other-key", peer.actor_id()),
-                        ..Signing::for_peer(&peer)
-                    },
-                )
-                .await?,
-            ),
+            "other object",
+            signed(&peer, &other_object).await?,
             StatusCode::UNAUTHORIZED,
         ),
         (
-            "F10 other object",
-            Prepared::Signed(signed(&peer, &other_object).await?),
-            StatusCode::UNAUTHORIZED,
-        ),
-        (
-            "F10 other Host",
-            Prepared::Signed(
-                sign(
-                    body.clone(),
-                    &Signing {
-                        host: "other.example".to_owned(),
-                        ..Signing::for_peer(&peer)
-                    },
-                )
-                .await?,
-            ),
+            "other Host",
+            sign(
+                body.clone(),
+                &Signing {
+                    host: "other.example".to_owned(),
+                    ..Signing::for_peer(&peer)
+                },
+            )
+            .await?,
             StatusCode::UNAUTHORIZED,
         ),
     ];
-    for (label, prepared, expected) in cases {
+    for (label, request, expected) in cases {
         // Given a fresh application that allows the peer.
         let app = app_for(&peer).await?;
-        let request = match prepared {
-            Prepared::Signed(request) => request,
-            Prepared::DatedAheadOfSending(skew) => {
-                let signing = Signing::for_peer(&peer).dated(SystemTime::now() + skew);
-                sign(body.clone(), &signing).await?
-            }
-        };
 
         // When a Follow that fails one check is posted.
         let status = post_inbox(&app, request).await?;
@@ -1609,7 +1618,7 @@ async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() 
     }
     assert_nothing_delivered(&peer)?;
 
-    // F9: the fetched actor names another actor.
+    // And when the fetched actor names another actor.
     let impostor = peer_serving(|origin, document| {
         let other = format!("{origin}/someone-else");
         document["id"] = json!(other);
@@ -1618,25 +1627,33 @@ async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() 
     .await?;
     let app = app_for(&impostor).await?;
     let status = post_inbox(&app, signed(&impostor, &follow(&impostor, 1)).await?).await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "F9");
-    assert!(app.recorded_nothing().await?, "F9: something was recorded");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "fetched actor names another actor"
+    );
+    assert!(
+        app.recorded_nothing().await?,
+        "fetched actor names another actor: something was recorded"
+    );
     assert_nothing_delivered(&impostor)?;
     app.close().await?;
 
-    // F11: the actor's origin is not allowed.
+    // And when the actor's origin is not allowed.
     let app = local_app(&[(ACTOR_ENV, LOCAL_ACTOR), (ORIGINS_ENV, ELSEWHERE)]).await?;
     let status = post_inbox(&app, signed(&peer, &follow(&peer, 1)).await?).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN, "F11");
-    assert!(app.recorded_nothing().await?, "F11: something was recorded");
+    assert_eq!(status, StatusCode::FORBIDDEN, "actor's origin not allowed");
+    assert!(
+        app.recorded_nothing().await?,
+        "actor's origin not allowed: something was recorded"
+    );
     assert_nothing_delivered(&peer)?;
     app.close().await
 }
 
-// ------------------------------------------------------------------------ R4 ----
-
 #[tokio::test]
-async fn r04_follow_repeated_after_its_accept_was_delivered_records_and_delivers_nothing()
--> TestResult {
+async fn follow_repeated_after_its_accept_was_delivered_records_and_delivers_nothing() -> TestResult
+{
     // Given a Follow whose Accept has been delivered and recorded, and a
     // second service that lets the test see the reaction has moved past it.
     let peer = valid_peer().await?;
@@ -1669,10 +1686,8 @@ async fn r04_follow_repeated_after_its_accept_was_delivered_records_and_delivers
     app.close().await
 }
 
-// ------------------------------------------------------------------------ R5 ----
-
 #[tokio::test]
-async fn r05_follow_with_a_new_id_after_delivery_is_recorded_and_accepted_again() -> TestResult {
+async fn follow_with_a_new_id_after_delivery_is_recorded_and_accepted_again() -> TestResult {
     // Given a Follow whose Accept has been delivered and recorded.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -1699,10 +1714,8 @@ async fn r05_follow_with_a_new_id_after_delivery_is_recorded_and_accepted_again(
     app.close().await
 }
 
-// ------------------------------------------------------------------------ R9 ----
-
 #[tokio::test]
-async fn r09_unresponsive_remote_does_not_hold_back_the_accept_for_another_service() -> TestResult {
+async fn unresponsive_remote_does_not_hold_back_the_accept_for_another_service() -> TestResult {
     // Given an Accept on its way to a remote inbox that does not answer.
     let (silent, gate) = unresponsive_peer().await?;
     let other = valid_peer().await?;
@@ -1725,10 +1738,8 @@ async fn r09_unresponsive_remote_does_not_hold_back_the_accept_for_another_servi
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N1 ----
-
 #[tokio::test]
-async fn n01_public_note_from_an_accepted_producer_is_recorded() -> TestResult {
+async fn public_note_from_an_accepted_producer_is_recorded() -> TestResult {
     // Given a service whose federation was accepted.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
@@ -1742,10 +1753,8 @@ async fn n01_public_note_from_an_accepted_producer_is_recorded() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N2 ----
-
 #[tokio::test]
-async fn n02_the_same_note_arriving_again_adds_no_event() -> TestResult {
+async fn the_same_note_arriving_again_adds_no_event() -> TestResult {
     // Given a Note already recorded.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
@@ -1771,10 +1780,8 @@ async fn n02_the_same_note_arriving_again_adds_no_event() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N3 ----
-
 #[tokio::test]
-async fn n03_create_without_urls_or_an_embedded_note_is_rejected_with_400() -> TestResult {
+async fn create_without_urls_or_an_embedded_note_is_rejected_with_400() -> TestResult {
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
     let valid = create(&peer, 1, &note(&peer, 1));
@@ -1814,10 +1821,8 @@ async fn n03_create_without_urls_or_an_embedded_note_is_rejected_with_400() -> T
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N4 ----
-
 #[tokio::test]
-async fn n04_create_failing_the_signature_checks_is_answered_like_a_follow() -> TestResult {
+async fn create_failing_the_signature_checks_is_answered_like_a_follow() -> TestResult {
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
     let body = serde_json::to_vec(&create(&peer, 1, &note(&peer, 1)))?;
@@ -1825,16 +1830,16 @@ async fn n04_create_failing_the_signature_checks_is_answered_like_a_follow() -> 
     missing_signature.headers.remove("signature");
     let mut body_changed = signed_create(&peer, 1).await?;
     body_changed.body = Bytes::from(serde_json::to_vec(&create(&peer, 2, &note(&peer, 2)))?);
-    let skewed = SystemTime::now() + Duration::from_secs(310);
+    let skewed = test_now() + Duration::from_secs(310);
     let cases = [
-        ("F4 no signature", missing_signature),
+        ("no signature", missing_signature),
         (
-            "F4 altered signature",
+            "altered signature",
             with_altered_signature(signed_create(&peer, 1).await?)?,
         ),
-        ("F4 body changed after signing", body_changed),
+        ("body changed after signing", body_changed),
         (
-            "F5 Digest not covered",
+            "Digest not covered",
             sign(
                 body.clone(),
                 &Signing {
@@ -1848,11 +1853,11 @@ async fn n04_create_failing_the_signature_checks_is_answered_like_a_follow() -> 
             .await?,
         ),
         (
-            "F6 Date outside the window",
+            "Date outside the window",
             sign(body.clone(), &Signing::for_peer(&peer).dated(skewed)).await?,
         ),
         (
-            "F7 other algorithm",
+            "other algorithm",
             sign(
                 body.clone(),
                 &Signing {
@@ -1863,7 +1868,7 @@ async fn n04_create_failing_the_signature_checks_is_answered_like_a_follow() -> 
             .await?,
         ),
         (
-            "F8 other keyId",
+            "other keyId",
             sign(
                 body.clone(),
                 &Signing {
@@ -1886,7 +1891,7 @@ async fn n04_create_failing_the_signature_checks_is_answered_like_a_follow() -> 
 }
 
 #[tokio::test]
-async fn n04_create_from_an_actor_with_an_unreadable_key_is_answered_502() -> TestResult {
+async fn create_from_an_actor_with_an_unreadable_key_is_answered_502() -> TestResult {
     // Given an allowed actor whose public key PEM cannot be read.
     let peer = peer_with_broken_public_key().await?;
     let app = app_for(&peer).await?;
@@ -1900,10 +1905,8 @@ async fn n04_create_from_an_actor_with_an_unreadable_key_is_answered_502() -> Te
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N5 ----
-
 #[tokio::test]
-async fn n05_create_for_another_host_is_rejected_with_401() -> TestResult {
+async fn create_for_another_host_is_rejected_with_401() -> TestResult {
     // Given a Create from the accepted producer signed for a different Host.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
@@ -1922,10 +1925,8 @@ async fn n05_create_for_another_host_is_rejected_with_401() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N6 ----
-
 #[tokio::test]
-async fn n06_create_from_an_unlisted_origin_is_rejected_with_403() -> TestResult {
+async fn create_from_an_unlisted_origin_is_rejected_with_403() -> TestResult {
     // Given an application that only allows another origin.
     let peer = valid_peer().await?;
     let app = local_app(&[(ACTOR_ENV, LOCAL_ACTOR), (ORIGINS_ENV, ELSEWHERE)]).await?;
@@ -1941,7 +1942,7 @@ async fn n06_create_from_an_unlisted_origin_is_rejected_with_403() -> TestResult
 }
 
 #[tokio::test]
-async fn n06_create_whose_actor_cannot_be_fetched_is_answered_502() -> TestResult {
+async fn create_whose_actor_cannot_be_fetched_is_answered_502() -> TestResult {
     // Given a remote that fails to serve its actor.
     let peer = spawn_peer(
         |_| {
@@ -1965,11 +1966,9 @@ async fn n06_create_whose_actor_cannot_be_fetched_is_answered_502() -> TestResul
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N7 ----
-
 #[tokio::test]
-async fn n07_note_attributed_to_someone_other_than_the_create_actor_is_rejected_with_401()
--> TestResult {
+async fn note_attributed_to_someone_other_than_the_create_actor_is_rejected_with_401() -> TestResult
+{
     // Given a Create by the accepted actor of a Note attributed to another
     // actor of the same service.
     let peer = valid_peer().await?;
@@ -1986,7 +1985,7 @@ async fn n07_note_attributed_to_someone_other_than_the_create_actor_is_rejected_
 }
 
 #[tokio::test]
-async fn n07_note_id_on_another_origin_than_the_actor_is_rejected_with_401() -> TestResult {
+async fn note_id_on_another_origin_than_the_actor_is_rejected_with_401() -> TestResult {
     // Given a Create of a Note whose id lives on another origin.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
@@ -2002,11 +2001,9 @@ async fn n07_note_id_on_another_origin_than_the_actor_is_rejected_with_401() -> 
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N8 ----
-
 #[tokio::test]
-async fn n08_create_from_a_service_whose_federation_was_not_accepted_is_rejected_with_403()
--> TestResult {
+async fn create_from_a_service_whose_federation_was_not_accepted_is_rejected_with_403() -> TestResult
+{
     // Given an allowed service that never sent a Follow.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
@@ -2021,7 +2018,7 @@ async fn n08_create_from_a_service_whose_federation_was_not_accepted_is_rejected
 }
 
 #[tokio::test]
-async fn n08_create_by_another_actor_of_an_accepted_service_is_recorded() -> TestResult {
+async fn create_by_another_actor_of_an_accepted_service_is_recorded() -> TestResult {
     // Given a service whose `/actor` sent the accepted Follow.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
@@ -2040,7 +2037,7 @@ async fn n08_create_by_another_actor_of_an_accepted_service_is_recorded() -> Tes
 }
 
 #[tokio::test]
-async fn n08_federation_of_one_service_does_not_admit_another() -> TestResult {
+async fn federation_of_one_service_does_not_admit_another() -> TestResult {
     // Given two allowed services, only the first of which sent a Follow.
     let accepted = valid_peer().await?;
     let stranger = valid_peer().await?;
@@ -2059,10 +2056,8 @@ async fn n08_federation_of_one_service_does_not_admit_another() -> TestResult {
     app.close().await
 }
 
-// ------------------------------------------------------------------------ N9 ----
-
 #[tokio::test]
-async fn n09_note_not_addressed_to_the_public_is_accepted_without_being_recorded() -> TestResult {
+async fn note_not_addressed_to_the_public_is_accepted_without_being_recorded() -> TestResult {
     // Given a Create whose audience is the followers collection only.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
@@ -2079,7 +2074,7 @@ async fn n09_note_not_addressed_to_the_public_is_accepted_without_being_recorded
 }
 
 #[tokio::test]
-async fn n09_every_spelling_and_position_of_the_public_audience_is_recorded() -> TestResult {
+async fn every_spelling_and_position_of_the_public_audience_is_recorded() -> TestResult {
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
     let followers = json!([format!("{}/followers", peer.actor_id())]);
@@ -2104,8 +2099,6 @@ async fn n09_every_spelling_and_position_of_the_public_audience_is_recorded() ->
     }
     app.close().await
 }
-
-// ------------------------------------------------------------- Create order ----
 
 #[tokio::test]
 async fn order_create_shape_check_wins_over_host_check() -> TestResult {

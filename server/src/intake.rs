@@ -1,5 +1,3 @@
-use std::time::SystemTime;
-
 use application::{
     ApplicationError,
     intake::{
@@ -16,6 +14,7 @@ use axum::{
     response::Response,
 };
 use kernel::intake::{DependOnHttpSignatureVerifier, HttpSignatureVerifier, RemoteActor};
+use port::clock::DependOnClock;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -92,7 +91,7 @@ pub(crate) async fn receive(
     match activity {
         IdentifiedActivity::Follow(follow) => intake.accept_follow(follow).await?,
         IdentifiedActivity::Create(create) => {
-            intake.accept_create(create, SystemTime::now()).await?
+            intake.accept_create(create, app.clock().now()).await?
         }
     }
     Ok(StatusCode::ACCEPTED)

@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::error::Error;
+use std::{error::Error, sync::Arc};
 
 use driver::{
     community::LocalIdentity, config::Config, keys::DevelopmentKey, remote::RemoteClient,
@@ -16,7 +16,10 @@ use kernel::{
     producer::{Accept, Follow},
 };
 use port::delivery::ActivityDelivery as _;
-use support::peer::{Peer, valid_peer};
+use support::{
+    clock::{FixedClock, test_now},
+    peer::{Peer, valid_peer},
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -36,6 +39,7 @@ fn client(remote_origins: &str) -> Result<(RemoteClient, Accept), Box<dyn Error>
         config.remote_origins().clone(),
         key,
         local.public_key().id().to_owned(),
+        Arc::new(FixedClock(test_now())),
     )
     .map_err(|error| format!("{error:?}"))?;
     Ok((client, accept_for(local)?))

@@ -4,4 +4,4 @@ mod aggregate;
 mod event;
 
 pub use aggregate::{Note, ReceiveNote};
-pub use event::{NoteCodec, NoteEvent};
+pub use event::NoteEvent;

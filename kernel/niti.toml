@@ -1,25 +1,19 @@
-# The stored bytes of `NoteEvent` and `ProducerEvent` are not decided by their
-# shape, which niti records, but by the codecs and the conversions to and from
-# `StoredNoteEvent` / `StoredProducerEvent` they go through. Hashing their
-# bodies makes `niti lock check` fail when they change, so that whoever
-# changes them decides whether the revision has to be raised.
+# `NoteEvent` and `ProducerEvent` derive serde, so the shape niti records,
+# serde attributes included, decides their JSON. Two things outside that shape
+# decide the stored bytes too, and their bodies are hashed so that
+# `niti lock check` fails when they change and whoever changes them decides
+# whether the revision has to be raised:
 #
-# `stored_id` and `stored_follow` are hashed too: the `TryFrom` conversions
-# call them to decide which stored ids decode, so a change to them changes
-# which stored bytes are read back as events.
-#
-# The serde attributes of the `Stored*` types are not part of these bodies;
-# the kernel tests that pin the stored JSON catch a change of them.
+# - `JsonCodec`, which every event is written and read with;
+# - the hand-written serde of `ActorId` and `ActivityId` (`manual` in the
+#   lock's `info`): it writes the identifier as the string it was given, and
+#   its check on reading decides which stored identifiers read back.
 [lock]
 functions = [
-  "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::encode",
-  "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::decode",
-  "kernel::note::event::<impl core::convert::From for StoredNoteEvent>::from",
-  "kernel::note::event::<impl core::convert::TryFrom for NoteEvent>::try_from",
-  "kernel::note::event::stored_id",
-  "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::encode",
-  "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::decode",
-  "kernel::producer::event::<impl core::convert::From for StoredProducerEvent>::from",
-  "kernel::producer::event::<impl core::convert::TryFrom for ProducerEvent>::try_from",
-  "kernel::producer::event::stored_follow",
+  "kernel::codec::<impl nitinol::contract::Codec for JsonCodec>::encode",
+  "kernel::codec::<impl nitinol::contract::Codec for JsonCodec>::decode",
+  "kernel::id::<impl serde::Serialize for ActorId>::serialize",
+  "kernel::id::<impl serde::Deserialize for ActorId>::deserialize",
+  "kernel::id::<impl serde::Serialize for ActivityId>::serialize",
+  "kernel::id::<impl serde::Deserialize for ActivityId>::deserialize",
 ]

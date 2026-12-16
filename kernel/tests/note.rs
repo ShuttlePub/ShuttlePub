@@ -111,10 +111,10 @@ fn note_event_reads_back_as_it_was_written() -> TestResult {
     let events = run(&mut Note::default(), receive(1)?)?;
     let event = events.first().ok_or("no event recorded")?;
 
-    let written = NoteCodec::encode(event)?;
-    let read = NoteCodec::decode(&written)?;
+    let written = <NoteCodec as Codec<NoteEvent>>::encode(event)?;
+    let read = <NoteCodec as Codec<NoteEvent>>::decode(&written)?;
 
-    assert_eq!(NoteCodec::encode(&read)?, written);
+    assert_eq!(<NoteCodec as Codec<NoteEvent>>::encode(&read)?, written);
     Ok(())
 }
 
@@ -134,7 +134,13 @@ fn note_event_is_stored_in_its_fixed_json_shape() -> TestResult {
         r#""raw":"{\"id\":\"https://remote.example/creates/1\",\"type\":\"Create\",\"actor\":\"https://remote.example/users/alice\",\"object\":{\"id\":\"https://remote.example/notes/1\",\"type\":\"Note\",\"attributedTo\":\"https://remote.example/users/alice\"}}"}"#,
     );
 
-    assert_eq!(std::str::from_utf8(&NoteCodec::encode(event)?)?, stored);
-    assert_eq!(&NoteCodec::decode(stored.as_bytes())?, event);
+    assert_eq!(
+        std::str::from_utf8(&<NoteCodec as Codec<NoteEvent>>::encode(event)?)?,
+        stored
+    );
+    assert_eq!(
+        &<NoteCodec as Codec<NoteEvent>>::decode(stored.as_bytes())?,
+        event
+    );
     Ok(())
 }

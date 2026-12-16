@@ -11,6 +11,6 @@ mod follow;
 pub use accept::Accept;
 pub use accept_outcome::{RecordAcceptDelivered, RecordAcceptFailed};
 pub use aggregate::{IsAccepted, Producer};
-pub use event::{ProducerCodec, ProducerEvent};
+pub use event::ProducerEvent;
 pub use federation::AcceptFederation;
 pub use follow::Follow;

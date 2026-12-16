@@ -82,8 +82,6 @@ fn accepted(n: u32) -> Result<Producer, Box<dyn Error>> {
     Ok(producer)
 }
 
-// ------------------------------------------------------- accept federation ----
-
 #[test]
 fn producer_that_never_federated_is_not_accepted() -> TestResult {
     assert!(!is_accepted(&Producer::default())?);
@@ -156,8 +154,6 @@ fn another_follow_after_the_accept_was_delivered_is_recorded() -> TestResult {
     Ok(())
 }
 
-// --------------------------------------------------- Accept delivered / not ----
-
 #[test]
 fn delivered_accept_is_recorded_once() -> TestResult {
     let mut producer = accepted(1)?;
@@ -207,8 +203,6 @@ fn delivery_of_an_earlier_follow_does_not_count_for_the_current_one() -> TestRes
     Ok(())
 }
 
-// --------------------------------------------------------------- storage ----
-
 #[test]
 fn producer_events_are_stored_under_the_shuttlepub_producer_family() {
     let event_type = ProducerEvent::EVENT_TYPE;
@@ -243,9 +237,9 @@ fn every_producer_event_reads_back_as_it_was_written() -> TestResult {
     .concat();
     assert_eq!(events.len(), 4);
     for event in &events {
-        let written = ProducerCodec::encode(event)?;
-        let read = ProducerCodec::decode(&written)?;
-        let rewritten = ProducerCodec::encode(&read)?;
+        let written = <ProducerCodec as Codec<ProducerEvent>>::encode(event)?;
+        let read = <ProducerCodec as Codec<ProducerEvent>>::decode(&written)?;
+        let rewritten = <ProducerCodec as Codec<ProducerEvent>>::encode(&read)?;
         assert_eq!(rewritten, written);
     }
     Ok(())
@@ -280,10 +274,68 @@ fn every_producer_event_is_stored_in_its_fixed_json_shape() -> TestResult {
     ];
     for (event, stored) in cases {
         assert_eq!(
-            std::str::from_utf8(&ProducerCodec::encode(&event)?)?,
+            std::str::from_utf8(&<ProducerCodec as Codec<ProducerEvent>>::encode(&event)?)?,
             stored
         );
-        assert_eq!(ProducerCodec::decode(stored.as_bytes())?, event);
+        assert_eq!(
+            <ProducerCodec as Codec<ProducerEvent>>::decode(stored.as_bytes())?,
+            event
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn identifiers_are_stored_as_given_rather_than_as_normalised_urls() -> TestResult {
+    // Given identifiers whose URL normalisation differs from the string they
+    // were received as: the parser adds a path to the actor and lowercases
+    // the scheme of the Follow.
+    let event = ProducerEvent::FederationAccepted {
+        actor: ActorId::parse("https://remote.example").map_err(|report| format!("{report:?}"))?,
+        inbox: INBOX.to_owned(),
+        follow: ActivityId::parse("HTTPS://remote.example/follows/1")
+            .map_err(|report| format!("{report:?}"))?,
+    };
+    let stored = r#"{"type":"FederationAccepted","actor":"https://remote.example","inbox":"https://remote.example/inbox","follow":"HTTPS://remote.example/follows/1"}"#;
+
+    // When the event is written and read back.
+    let written = <ProducerCodec as Codec<ProducerEvent>>::encode(&event)?;
+    let read = <ProducerCodec as Codec<ProducerEvent>>::decode(stored.as_bytes())?;
+
+    // Then both identifiers keep the exact string they were given.
+    assert_eq!(std::str::from_utf8(&written)?, stored);
+    assert_eq!(read, event);
+    Ok(())
+}
+
+#[test]
+fn stored_event_whose_identifier_is_not_a_url_cannot_be_read() -> TestResult {
+    let cases = [
+        (
+            "actor",
+            r#"{"type":"FederationAccepted","actor":"not a url","inbox":"https://remote.example/inbox","follow":"https://remote.example/follows/1"}"#,
+        ),
+        (
+            "follow",
+            r#"{"type":"AcceptDelivered","follow":"not a url"}"#,
+        ),
+    ];
+    for (label, stored) in cases {
+        // Given a stored event, well-formed JSON of a known variant, whose
+        // `label` identifier fails the check the identifier is made with.
+        // When it is read back.
+        let read = <ProducerCodec as Codec<ProducerEvent>>::decode(stored.as_bytes());
+
+        // Then reading fails on its content, not on its JSON syntax.
+        let error = match read {
+            Ok(event) => return Err(format!("{label}: read back as {event:?}").into()),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.classify(),
+            serde_json::error::Category::Data,
+            "{label}: {error}"
+        );
     }
     Ok(())
 }

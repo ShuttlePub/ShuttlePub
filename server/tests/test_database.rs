@@ -1,22 +1,28 @@
-//! The databases `support::postgres` makes on the test server: each test's
-//! own is gone once the test is over, and one a run left behind (a test that
-//! was interrupted) is removed by a later run once it is over an hour old,
-//! while the databases of tests still running are left alone.
-//!
-//! Test names carry the issue's check numbers `p03_` and `p04_`.
+//! The schemas `support::postgres` makes for the tests, all in one database
+//! on the test server: a test's application works in its own schema, named
+//! by nothing but the URL it is given; tests do not see each other's events;
+//! a test's schema is gone once the test is over; and one a run left behind
+//! (a test that was interrupted) is removed by a later run once it is over an
+//! hour old, while the schemas of tests still running are left alone.
 
 mod support;
 
 use std::{
     error::Error,
-    io::{Read as _, Write as _},
-    net::TcpStream,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
-use nitinol::sqlx::sqlx::{self, AssertSqlSafe, Executor as _, PgPool, postgres::PgPoolOptions};
+use kernel::{
+    id::{ActivityId, ActorId},
+    note::{Note, NoteEvent, ReceiveNote},
+};
+use nitinol::{
+    contract::{Codec, Event},
+    eventsource::Shutdown,
+    sqlx::sqlx::{self, AssertSqlSafe, Executor as _, PgPool, postgres::PgPoolOptions},
+};
 use support::{
-    postgres::{TestDatabase, database_name, drop_stale_databases},
+    postgres::{TestDatabase, drop_stale_schemas, schema_name},
     wait::{REACTION_DEADLINE, eventually},
 };
 
@@ -24,180 +30,215 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-async fn admin(server_url: &str) -> Result<PgPool, Box<dyn Error>> {
+/// Event family of the note aggregate, as the event type a journal row
+/// carries starts with it.
+const NOTE: &str = "shuttlepub.note.v1";
+
+/// A connection to the database the test schemas are made in, whose search
+/// path points at no test's schema.
+async fn admin(database: &TestDatabase) -> Result<PgPool, Box<dyn Error>> {
     Ok(PgPoolOptions::new()
         .max_connections(1)
-        .connect(server_url)
+        .connect(database.server_url())
         .await?)
 }
 
-async fn exists(admin: &PgPool, name: &str) -> Result<bool, Box<dyn Error>> {
+async fn schema_exists(admin: &PgPool, name: &str) -> Result<bool, Box<dyn Error>> {
     Ok(
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
             .bind(name)
             .fetch_one(admin)
             .await?,
     )
 }
 
-/// A database named as `support::postgres` names one made at `created_at`.
+/// A schema named as `support::postgres` names one made at `created_at`.
 async fn create_made_at(admin: &PgPool, created_at: SystemTime) -> Result<String, Box<dyn Error>> {
-    let name = database_name(created_at);
-    // A database name cannot be a bind parameter; this one is made of a
-    // fixed prefix, digits and hex, so nothing in it was shaped by input.
+    let name = schema_name(created_at);
+    // A schema name cannot be a bind parameter; this one is made of a fixed
+    // prefix, digits and hex, so nothing in it was shaped by input.
     admin
-        .execute(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(AssertSqlSafe(format!("CREATE SCHEMA {name}")))
         .await?;
     Ok(name)
 }
 
-async fn drop_database(admin: &PgPool, name: &str) -> TestResult {
+async fn drop_schema(admin: &PgPool, name: &str) -> TestResult {
     admin
         .execute(AssertSqlSafe(format!(
-            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+            "DROP SCHEMA IF EXISTS {name} CASCADE"
         )))
         .await?;
     Ok(())
 }
 
-/// A connection to the database `name` that the server has asked to
-/// authenticate and that never answers. Until the server gives up on it, the
-/// server does not finish removing that database: the state a connection the
-/// application opens on the test's runtime is left in while that runtime is
-/// held up.
-async fn connection_stalled_in_its_handshake(
-    server_url: &str,
-    name: &str,
-) -> Result<TcpStream, Box<dyn Error>> {
-    let url = reqwest::Url::parse(server_url)?;
-    let host = url
-        .host_str()
-        .ok_or("the test server URL names no host")?
-        .to_owned();
-    let port = url.port().ok_or("the test server URL names no port")?;
-    let mut parameters = Vec::new();
-    for (key, value) in [("user", url.username()), ("database", name)] {
-        parameters.extend_from_slice(key.as_bytes());
-        parameters.push(0);
-        parameters.extend_from_slice(value.as_bytes());
-        parameters.push(0);
-    }
-    parameters.push(0);
-    // A StartupMessage: its length, protocol version 3.0, then the parameters.
-    let length = u32::try_from(8 + parameters.len())?;
-    let mut startup = length.to_be_bytes().to_vec();
-    startup.extend_from_slice(&196_608_u32.to_be_bytes());
-    startup.extend_from_slice(&parameters);
-    Ok(
-        tokio::task::spawn_blocking(move || -> Result<TcpStream, Box<dyn Error + Send + Sync>> {
-            let mut stream = TcpStream::connect((host.as_str(), port))?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            stream.write_all(&startup)?;
-            // An Authentication message: `R`, its length, then the method,
-            // which is 0 only when the server asks for nothing.
-            let mut reply = [0_u8; 9];
-            stream.read_exact(&mut reply)?;
-            let method = u32::from_be_bytes([reply[5], reply[6], reply[7], reply[8]]);
-            if reply[0] != b'R' || method == 0 {
-                return Err(
-                    "the test server did not ask the connection to authenticate, so the \
-                     connection cannot be held part way through its handshake"
-                        .into(),
-                );
-            }
-            Ok(stream)
-        })
-        .await?
-        .map_err(|error| error.to_string())?,
-    )
+/// Has the application's event-sourcing system on `database` record that the
+/// Note `note` arrived, and stops the system.
+async fn record_note(database: &TestDatabase, note: &str) -> TestResult {
+    let system = database.event_source_system().await?;
+    let note = ActivityId::parse(note).map_err(|report| format!("{report:?}"))?;
+    let command = ReceiveNote {
+        activity: ActivityId::parse(format!("{}/create", note.as_str()))
+            .map_err(|report| format!("{report:?}"))?,
+        note: note.clone(),
+        author: ActorId::parse("https://remote.example/actor")
+            .map_err(|report| format!("{report:?}"))?,
+        producer: "remote.example".to_owned(),
+        received_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000),
+        raw: "{}".to_owned(),
+    };
+    let outcome = system
+        .spawn_aggregate::<Note>(Note::aggregate_id(&note))
+        .await
+        .ask(command)
+        .await
+        .map_err(|error| format!("{error:?}"));
+    system.shutdown().await;
+    Ok(outcome?)
 }
 
-// ------------------------------------------------------------------------ P3 ----
+/// The Notes the journal the application on `database` reads holds.
+async fn notes_seen_by(database: &TestDatabase) -> Result<Vec<String>, Box<dyn Error>> {
+    let pool = database.connect().await?;
+    let payloads: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT payload FROM nitinol_journal WHERE event_type LIKE $1")
+            .bind(format!("{NOTE}.%"))
+            .fetch_all(&pool)
+            .await?;
+    payloads
+        .iter()
+        .map(|payload| {
+            let NoteEvent::Received { note, .. } =
+                <<NoteEvent as Event>::Codec as Codec<NoteEvent>>::decode(payload)?;
+            Ok(note.as_str().to_owned())
+        })
+        .collect()
+}
 
 #[tokio::test]
-async fn p03_a_test_database_is_removed_from_the_server_when_the_test_drops_it() -> TestResult {
+async fn application_works_in_the_test_schema_of_the_shared_database() -> TestResult {
+    // Given a test's database.
+    let database = TestDatabase::create().await?;
+    let name = database.name().to_owned();
+    let admin = admin(&database).await?;
+
+    // When the application connects to it the way `main` does.
+    let pool = database.connect().await?;
+
+    // Then its connections are in the test's schema of the database every
+    // test shares, where its migrations made the journal.
+    let database_of_the_application: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await?;
+    let shared_database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&admin)
+        .await?;
+    let schema_of_the_application: Option<String> = sqlx::query_scalar("SELECT current_schema()")
+        .fetch_one(&pool)
+        .await?;
+    let journal_in_the_schema: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("{name}.nitinol_journal"))
+        .fetch_one(&admin)
+        .await?;
+    admin.close().await;
+    database.remove().await?;
+    assert_eq!(database_of_the_application, shared_database);
+    assert_eq!(schema_of_the_application.as_deref(), Some(name.as_str()));
+    assert!(
+        journal_in_the_schema,
+        "the migrations did not run in the schema"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tests_on_the_same_database_see_only_their_own_events() -> TestResult {
+    // Given two tests' databases on the same server.
+    let first = TestDatabase::create().await?;
+    let second = TestDatabase::create().await?;
+
+    // When each records a Note of its own.
+    record_note(&first, "https://remote.example/notes/1").await?;
+    record_note(&second, "https://remote.example/notes/2").await?;
+
+    // Then each sees its own Note and not the other's.
+    let seen_by_first = notes_seen_by(&first).await?;
+    let seen_by_second = notes_seen_by(&second).await?;
+    let counted_by_first = first.recorded(NOTE).await?;
+    let counted_by_second = second.recorded(NOTE).await?;
+    first.remove().await?;
+    second.remove().await?;
+    assert_eq!(seen_by_first, ["https://remote.example/notes/1"]);
+    assert_eq!(seen_by_second, ["https://remote.example/notes/2"]);
+    assert_eq!((counted_by_first, counted_by_second), (1, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_test_schema_is_gone_once_the_test_removes_it() -> TestResult {
+    // Given a test's database, migrated by the application, which has stopped.
+    let database = TestDatabase::create().await?;
+    let name = database.name().to_owned();
+    let admin = admin(&database).await?;
+    database.connect().await?;
+    assert!(schema_exists(&admin, &name).await?, "schema precondition");
+
+    // When the test removes it.
+    database.remove().await?;
+
+    // Then its schema, and everything the application made in it, is gone.
+    let kept = schema_exists(&admin, &name).await?;
+    admin.close().await;
+    assert!(!kept, "the schema {name} was kept");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_test_schema_is_gone_once_the_test_drops_it() -> TestResult {
     // Given a test's database, still connected to as the application's
     // connections are when a test ends.
     let database = TestDatabase::create().await?;
     let name = database.name().to_owned();
-    let admin = admin(database.server_url()).await?;
+    let admin = admin(&database).await?;
     let _application = database.connect().await?;
-    assert!(exists(&admin, &name).await?, "database precondition");
+    assert!(schema_exists(&admin, &name).await?, "schema precondition");
 
-    // When the test is done with it.
+    // When the test is done with it without removing it.
     drop(database);
 
-    // Then the server removes it. Dropping waits for the removal only for a
-    // bounded time, after which the server finishes it on its own, so its
-    // absence is awaited rather than read at once.
+    // Then its schema is removed. Dropping does not hold the test up for the
+    // removal, so the schema's absence is awaited rather than read at once.
     eventually(
         &format!("{name} being removed"),
         REACTION_DEADLINE,
-        async || Ok(!exists(&admin, &name).await?),
+        async || Ok(!schema_exists(&admin, &name).await?),
     )
     .await
 }
 
 #[tokio::test]
-async fn p03_dropping_a_test_database_does_not_hold_up_the_test_while_the_server_is_kept_waiting()
--> TestResult {
-    // Given a test's database that the server cannot remove yet: a
-    // connection to it is part way through its handshake and stays so.
-    let database = TestDatabase::create().await?;
-    let name = database.name().to_owned();
-    let admin = admin(database.server_url()).await?;
-    let stalled = connection_stalled_in_its_handshake(database.server_url(), &name).await?;
-
-    // When the test drops it without removing it first.
-    let started = Instant::now();
-    drop(database);
-    let held_for = started.elapsed();
-
-    // Then the test goes on while the server still holds the database, and
-    // the server removes it once the handshake is over.
-    let kept_while_stalled = exists(&admin, &name).await?;
-    drop(stalled);
-    eventually(
-        &format!("{name} being removed after the handshake ended"),
-        REACTION_DEADLINE,
-        async || Ok(!exists(&admin, &name).await?),
-    )
-    .await?;
-    assert!(
-        kept_while_stalled,
-        "the database was gone before the handshake ended, so the server was never kept waiting"
-    );
-    assert!(
-        held_for < Duration::from_secs(2),
-        "dropping the database held the test up for {held_for:?}"
-    );
-    Ok(())
-}
-
-// ------------------------------------------------------------------------ P4 ----
-
-#[tokio::test]
-async fn p04_removing_stale_databases_keeps_those_made_within_the_hour() -> TestResult {
-    // Given, on the test server, a database a test has just made, one made 59
-    // minutes ago and one made 61 minutes ago.
+async fn removing_stale_schemas_keeps_those_made_within_the_hour() -> TestResult {
+    // Given, in the test database, a schema a test has just made, one made
+    // 59 minutes ago and one made 61 minutes ago.
     let current = TestDatabase::create().await?;
-    let admin = admin(current.server_url()).await?;
+    let admin = admin(&current).await?;
     let now = SystemTime::now();
     let young = create_made_at(&admin, now - 59 * MINUTE).await?;
     let stale = create_made_at(&admin, now - 61 * MINUTE).await?;
 
-    // When the stale databases are removed as of now.
-    let removed = drop_stale_databases(current.server_url(), now).await;
+    // When the stale schemas are removed as of now.
+    let removed = drop_stale_schemas(current.server_url(), now).await;
 
     // Then only the one over an hour old is gone.
-    let current_kept = exists(&admin, current.name()).await?;
-    let young_kept = exists(&admin, &young).await?;
-    let stale_kept = exists(&admin, &stale).await?;
-    drop_database(&admin, &young).await?;
-    drop_database(&admin, &stale).await?;
+    let current_kept = schema_exists(&admin, current.name()).await?;
+    let young_kept = schema_exists(&admin, &young).await?;
+    let stale_kept = schema_exists(&admin, &stale).await?;
+    drop_schema(&admin, &young).await?;
+    drop_schema(&admin, &stale).await?;
+    admin.close().await;
     removed?;
-    assert!(current_kept, "the running test's database was removed");
-    assert!(young_kept, "a database made 59 minutes ago was removed");
-    assert!(!stale_kept, "a database made 61 minutes ago was kept");
+    assert!(current_kept, "the running test's schema was removed");
+    assert!(young_kept, "a schema made 59 minutes ago was removed");
+    assert!(!stale_kept, "a schema made 61 minutes ago was kept");
     current.remove().await
 }

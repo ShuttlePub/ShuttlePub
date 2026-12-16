@@ -1,4 +1,5 @@
 use error_stack::{Report, ResultExt};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use url::{Position, Url};
 
 use crate::KernelError;
@@ -33,6 +34,21 @@ impl ActorId {
     }
 }
 
+/// Written as the string it was given; read back through [`ActorId::parse`],
+/// so a string that is not a URL fails to deserialize.
+impl Serialize for ActorId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for ActorId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(String::deserialize(deserializer)?)
+            .map_err(|report| D::Error::custom(format!("actor id: {report}")))
+    }
+}
+
 impl From<Url> for ActorId {
     fn from(url: Url) -> Self {
         Self {
@@ -63,5 +79,20 @@ impl ActivityId {
 
     pub fn as_url(&self) -> &Url {
         &self.url
+    }
+}
+
+/// Written as the string it was given; read back through
+/// [`ActivityId::parse`], so a string that is not a URL fails to deserialize.
+impl Serialize for ActivityId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for ActivityId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(String::deserialize(deserializer)?)
+            .map_err(|report| D::Error::custom(format!("activity id: {report}")))
     }
 }

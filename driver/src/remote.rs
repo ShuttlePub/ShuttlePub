@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use error_stack::{Report, ResultExt};
 use kernel::KernelError;
+use port::clock::Clock;
 use url::Url;
 
 use crate::{DriverError, config::RemoteOrigins, delivery::RequestSigner, keys::DevelopmentKey};
@@ -18,11 +19,13 @@ pub struct RemoteClient {
 }
 
 impl RemoteClient {
-    /// `key_id` is the id under which the local actor publishes `key`.
+    /// `key_id` is the id under which the local actor publishes `key`; a
+    /// delivery is dated with what `clock` reads.
     pub fn new(
         origins: RemoteOrigins,
         key: DevelopmentKey,
         key_id: String,
+        clock: Arc<dyn Clock>,
     ) -> Result<Self, Report<DriverError>> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -34,7 +37,7 @@ impl RemoteClient {
         Ok(Self {
             http,
             origins,
-            signer: RequestSigner::new(key, key_id),
+            signer: RequestSigner::new(key, key_id, clock),
         })
     }
 

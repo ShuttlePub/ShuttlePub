@@ -3,9 +3,12 @@
   "path": "shuttlepub.note.v1.NoteEvent",
   "revision": 1,
   "content_type": "application/json",
-  "shape_sha256": "554b8f3c61ad015db7ec9029e1037dcf5ec422607951d4752544f36a3259a475",
+  "shape_sha256": "41aaba7b9f4978f9148402ae5d228f2d632bc3b073fe816d2f1344e99886cf99",
   "shape": {
     "node": "enum",
+    "attrs": [
+      "serde(tag = \"type\")"
+    ],
     "variants": [
       {
         "name": "Received",
@@ -103,9 +106,9 @@
   },
   "info": {
     "type": "kernel::note::event::NoteEvent",
-    "codec": "kernel::note::event::NoteCodec",
+    "codec": "kernel::codec::JsonCodec",
     "crate": "kernel",
-    "serialize": "absent",
-    "deserialize": "absent"
+    "serialize": "derived",
+    "deserialize": "derived"
   }
 }

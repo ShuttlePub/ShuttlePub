@@ -21,6 +21,7 @@ use sha2::Sha256;
 
 use super::{
     activity::LOCAL_HOST,
+    clock::test_now,
     peer::{Peer, remote_key},
 };
 
@@ -61,7 +62,10 @@ impl SignerKey for RemoteSigner {
 }
 
 /// How the remote side signs a request to the local inbox. `for_peer` is a
-/// signature the local application must accept; tests change one aspect.
+/// signature the in-process application, whose clock reads
+/// [`test_now`](super::clock::test_now), must accept; tests change one
+/// aspect. A request to the binary, which reads the system clock, is
+/// [`dated`](Self::dated) with the system's time.
 pub struct Signing {
     pub key_id: String,
     pub algorithm: &'static str,
@@ -77,7 +81,7 @@ impl Signing {
             algorithm: "rsa-sha256",
             covered: REQUIRED_COMPONENTS.to_vec(),
             host: LOCAL_HOST.to_owned(),
-            date: Some(httpdate::fmt_http_date(SystemTime::now())),
+            date: Some(httpdate::fmt_http_date(test_now())),
         }
     }
 
@@ -147,7 +151,8 @@ pub async fn sign(body: Vec<u8>, signing: &Signing) -> Result<InboxRequest, Box<
     })
 }
 
-/// `activity`, correctly signed by the peer's `/actor`.
+/// `activity`, correctly signed by the peer's `/actor` and dated
+/// [`test_now`](super::clock::test_now).
 pub async fn signed(peer: &Peer, activity: &Value) -> Result<InboxRequest, Box<dyn Error>> {
     sign(serde_json::to_vec(activity)?, &Signing::for_peer(peer)).await
 }

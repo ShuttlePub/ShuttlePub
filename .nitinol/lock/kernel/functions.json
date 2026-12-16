@@ -1,12 +1,8 @@
 {
-  "kernel::note::event::<impl core::convert::From for StoredNoteEvent>::from": "755181cf5c0ba7402512c89a9749dfce1319fddfa17a558d35dfa1b05a524ca7",
-  "kernel::note::event::<impl core::convert::TryFrom for NoteEvent>::try_from": "b2bfc4529034a4ea12db988f4b9ddf999aa93d7622234b7d7302468164838e0c",
-  "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::decode": "69ec026af4075ccd46fb2f0b1e51bd0c572c7b13c8b2059f74a31e6184e73870",
-  "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::encode": "3debbb7c73d6081ff8cc571e656c742b17ea18821d64dec01be800cd8bb8482b",
-  "kernel::note::event::stored_id": "16ad039d2d3c29212c5521c8180426eea695ebb23397c13a168033e106978a97",
-  "kernel::producer::event::<impl core::convert::From for StoredProducerEvent>::from": "580c5863d7322d6f4ac3d69e58051d4e4d34786b6ed9b4a6859fdbb184ce0dc4",
-  "kernel::producer::event::<impl core::convert::TryFrom for ProducerEvent>::try_from": "d2426f711744795a0a7871c44806ac362bbb680b12fb978428560bd879823d54",
-  "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::decode": "0847cc8ebf0da9787a9545b23bb7e177ab47655c1a3eff9c73dff1ed07badb7b",
-  "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::encode": "c422e95abfff04bc3c56c8a9eb5d333ebf1786d70cd92cc2624b90c4e3534593",
-  "kernel::producer::event::stored_follow": "fe580f295fe5a5836e56d048f432df8826a3b8e597b71746b27a39458e7c4780"
+  "kernel::codec::<impl nitinol::contract::Codec for JsonCodec>::decode": "9a5d5fe419eb3c45723ed5381f9963d2f32009a3907b4aee42c2b4f6621fdb7a",
+  "kernel::codec::<impl nitinol::contract::Codec for JsonCodec>::encode": "6f678845ad0a8f97035eabbc937ecd4cb5a74a609f07e4a455ae7e0447636bfd",
+  "kernel::id::<impl serde::Deserialize for ActivityId>::deserialize": "d50763b9cac511f81aef4e88437d091c7c0e54fbba05070ffdaebdffceb1d8a5",
+  "kernel::id::<impl serde::Deserialize for ActorId>::deserialize": "948f3a3b5740fdba5077768c14dfe54975b15b20dfb8ab99b0fd882f55fbfd7f",
+  "kernel::id::<impl serde::Serialize for ActivityId>::serialize": "7edd1a543b13b532876efe205b17c65c941aee5297aa36ca69e363b1f5a307a4",
+  "kernel::id::<impl serde::Serialize for ActorId>::serialize": "7edd1a543b13b532876efe205b17c65c941aee5297aa36ca69e363b1f5a307a4"
 }
