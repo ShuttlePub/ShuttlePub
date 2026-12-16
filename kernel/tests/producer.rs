@@ -16,7 +16,7 @@ use kernel::{
         RecordAcceptFailed,
     },
 };
-use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event, Query};
+use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event, Format, Query};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type ProducerCodec = <ProducerEvent as Event>::Codec;
@@ -218,6 +218,17 @@ fn producer_events_are_stored_under_the_shuttlepub_producer_family() {
         event_type.to_string(),
         "shuttlepub.producer.v1.ProducerEvent"
     );
+}
+
+#[test]
+fn producer_events_are_stored_as_json_at_revision_1() {
+    // A journal row carries both, and reading a row back checks them against
+    // the declaration, so they belong to the stored format.
+    assert_eq!(
+        <ProducerCodec as Format>::CONTENT_TYPE.as_str(),
+        "application/json"
+    );
+    assert_eq!(<ProducerEvent as Event>::REVISION, 1);
 }
 
 #[test]

@@ -1,0 +1,10 @@
+{
+  "kernel::note::event::<impl core::convert::From for StoredNoteEvent>::from": "755181cf5c0ba7402512c89a9749dfce1319fddfa17a558d35dfa1b05a524ca7",
+  "kernel::note::event::<impl core::convert::TryFrom for NoteEvent>::try_from": "b2bfc4529034a4ea12db988f4b9ddf999aa93d7622234b7d7302468164838e0c",
+  "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::decode": "69ec026af4075ccd46fb2f0b1e51bd0c572c7b13c8b2059f74a31e6184e73870",
+  "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::encode": "3debbb7c73d6081ff8cc571e656c742b17ea18821d64dec01be800cd8bb8482b",
+  "kernel::producer::event::<impl core::convert::From for StoredProducerEvent>::from": "580c5863d7322d6f4ac3d69e58051d4e4d34786b6ed9b4a6859fdbb184ce0dc4",
+  "kernel::producer::event::<impl core::convert::TryFrom for ProducerEvent>::try_from": "d2426f711744795a0a7871c44806ac362bbb680b12fb978428560bd879823d54",
+  "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::decode": "0847cc8ebf0da9787a9545b23bb7e177ab47655c1a3eff9c73dff1ed07badb7b",
+  "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::encode": "c422e95abfff04bc3c56c8a9eb5d333ebf1786d70cd92cc2624b90c4e3534593"
+}

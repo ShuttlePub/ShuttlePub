@@ -14,6 +14,14 @@ SHUTTLEPUB_DATABASE_URL=postgres://shuttlepub:shuttlepub@127.0.0.1:5432/shuttlep
 `docker compose down` stops PostgreSQL and keeps its data in the `postgres`
 volume; `docker compose down -v` removes the data too.
 
+A database that already holds events written before nitinol 0.11 cannot be
+migrated (see Persistence), and there is nothing in it to keep, so recreate it:
+
+```sh
+docker compose down -v
+docker compose up -d --wait
+```
+
 `SHUTTLEPUB_DATABASE_URL` is required: without it, or when the database cannot
 be reached or migrated, the server stops with an error before it listens. The
 connection is made without TLS (see Persistence). Defaults: `127.0.0.1:3000`,
@@ -44,9 +52,9 @@ Five crates, depending only downwards:
 | `driver` | Adapters implementing the ports (remote HTTP client, HTTP signatures, the in-memory signing key, the local actor), loading the settings, `DriverError` | `kernel`, `port` | none |
 | `server` | The composition root (`Handler`, `AppModule`), axum routes and middleware, the HTTP status mapping, the PostgreSQL wiring, starting the reaction, the `/api/v1` contract and `main` | `application`, `driver`, `kernel`, `port` | `eventsource`, `postgres` |
 
-`kernel` does not depend on tokio, `nitinol-runtime`, axum, reqwest or sqlx;
-`application` does not depend on axum, reqwest or sqlx
-(`scripts/ci/structural-checks.sh` checks both and the table above). Kernel
+`kernel` and `port` do not depend on tokio, `nitinol-runtime`, axum, reqwest
+or sqlx; `application` does not depend on axum, reqwest or sqlx
+(`scripts/ci/structural-checks.sh` checks these and the table above). Kernel
 types are never used as JSON: `server` and `driver` convert at their boundary
 with their own serde types, and the event codecs with private storage types.
 
@@ -86,7 +94,11 @@ own.
   and hands it out through `application::eventsource::DependOnEventSourceSystem`.
   `ProducerService` and `NoteService` send commands to an aggregate's
   `AggregateProxy` with `ask_with_retry` (nitinol's default `RetryPolicy`) and
-  queries with `exec`. The store is fixed to `PostgresStore` in `server`: the
+  queries with `exec`. An aggregate stopped on its idle timeout (see
+  Persistence) stays known to the system until a dispatch fails to reach it;
+  `ask_with_retry` absorbs that failure, and `ProducerService::is_accepted`
+  asks once more when its `exec` fails that way, which replays the aggregate.
+  The store is fixed to `PostgresStore` in `server`: the
   `Handler`, the axum state, `server::router` and the route functions take no
   store type parameter, and no feature switches the store. `application` stays
   generic over the store (`DependOnEventSourceSystem::Store`), so its tests run
@@ -199,6 +211,11 @@ the events it covers are recorded (in PostgreSQL, through a transaction
 `server::database::PoolTransactions` opens), so a restart resumes after the
 last position saved instead of sending past Accepts again. An event may still
 be taken twice, after a failure or a restart, and its Accept delivered twice.
+Its projector stops on the idle timeout like the aggregates (see Persistence)
+and is started again by the next `ProducerEvent` appended, catching up from
+the saved position. `server::delivery::AcceptDeliveryHandle` tells whether it
+is running (`is_active`) and stops it (`stop`), whether or not it is running at
+the time; after `stop` nothing appended starts it again.
 
 `GET /actor` serves the actor as `application/activity+json` (`Application`
 with `id`, `inbox` and `publicKey`) without a signature.
@@ -208,15 +225,39 @@ in [emumet-contract.md](emumet-contract.md).
 
 ## Persistence
 
-Events are kept with nitinol 0.8's PostgreSQL provider (`nitinol-sqlx` 0.7,
+Events are kept with nitinol 0.11's PostgreSQL provider (`nitinol-sqlx` 0.8,
 `PostgresStore`): the journal, the projection offsets and the snapshots in one
-database. At startup the server, in this order, reads the settings, generates
+database. Each journal row carries, besides the event type and the payload,
+the content type of the payload (`application/json`, the `Format` of
+`ProducerCodec` and `NoteCodec`) and the revision of the event's shape (1 for
+both events); nitinol writes them from the event's declaration and refuses to
+decode a row whose content type or revision is not the declared one.
+nitinol-sqlx's migration 5, which adds those columns, fails on a journal that
+already holds rows. No migration of the rows written before it is provided,
+as there are none to keep: recreate the development database instead (see
+Run).
+
+At startup the server, in this order, reads the settings, generates
 the signing key, connects to `SHUTTLEPUB_DATABASE_URL`, applies nitinol-sqlx's
 migrations with `PostgresEventStore::migrate` (recorded in
 `nitinol_migrations`), builds the `EventSourceSystem`, starts the Accept
-delivery and then listens. On Ctrl-C it stops listening first and then stops
-the Accept delivery. The application has no migrations of its own yet; one that
-adds a read model will run its own with `sqlx::migrate!()`.
+delivery and then listens. On Ctrl-C (`server::serve`) it stops listening,
+answering the requests already in flight first; then stops the Accept
+delivery; then shuts the `EventSourceSystem` down (nitinol's `Shutdown`),
+which stops every aggregate and projector, and ends once they have all
+stopped. The application has no migrations of its own yet; one that adds a
+read model will run its own with `sqlx::migrate!()`.
+
+The system's processes stop after 5 minutes without a message
+(`server::database::IDLE_TIMEOUT`, the system-wide default of nitinol's
+`ProcessSystem`, which `server::database::event_source_system` takes as an
+argument; there is no setting for it). The aggregates and the Accept
+delivery's projector use that default, none sets its own. A stopped aggregate
+is replayed from its events by the next command or query sent to it. A stopped
+projector is started again by nitinol's projection activator as soon as an
+event it follows is appended through the system, and resumes from its saved
+offset. nitinol's watcher for appends by other writers is left at its default:
+this service is the only writer of its database.
 
 nitinol currently runs on a single node, and so does this service: one process
 per database, with no locking or leader election between processes. That is
@@ -225,6 +266,38 @@ gain the most from horizontal scaling); what running on one node teaches is
 meant to feed nitinol's clustering. nitinol-sqlx enables none of sqlx's TLS
 features, so the connection to PostgreSQL is not encrypted and a server that
 requires TLS cannot be used.
+
+### Schema lock (niti)
+
+The stored shape of `ProducerEvent` and `NoteEvent` is locked in
+`.nitinol/lock/` by [niti](https://github.com/HalsekiRaika/nitinol), nitinol's
+schema lock tool: for each event its shape, its revision and its content type,
+and the versions of the crates outside the workspace its shape uses.
+`kernel/niti.toml` also has the bodies of the codecs' `encode` and `decode`,
+and of the conversions to and from the private `Stored*` types they go
+through, hashed into the lock: those, not the shape niti records, decide the
+stored bytes. A change of the serde attributes of the `Stored*` types is not
+caught by those hashes; the kernel tests that pin the stored JSON catch it.
+
+niti and `cargo niti` are in the development shell of `flake.nix`; niti brings
+the nightly toolchain it compiles the workspace with. `.nitinol/lock/` is
+committed with the code:
+
+```sh
+niti lock update                  # write .nitinol/lock/
+scripts/ci/schema-lock-check.sh   # niti lock check
+```
+
+`scripts/ci/schema-lock-check.sh` fails when niti is not on `PATH`. CI and
+`scripts/ci/structural-checks.sh` do not run it, as CI has no niti.
+
+To change an event's shape, or a locked function: make the change, and
+`scripts/ci/schema-lock-check.sh` fails, printing the difference and "raise
+REVISION or revert the change, then run niti lock update". If the stored bytes
+change, decide whether the revision has to be raised
+(`#[event(revision = N)]`; both events are at the default 1) and how rows of
+the earlier revision are read. Then run `niti lock update` and commit the
+change of `.nitinol/lock/` with the code.
 
 ## Provenance
 
@@ -248,10 +321,12 @@ cargo test --workspace --all-features --locked
 cargo build --workspace --locked
 git diff --check
 scripts/ci/structural-checks.sh
+scripts/ci/schema-lock-check.sh   # in the development shell, where niti is
 ```
 
-CI (`.github/workflows/lint-and-test.yml`) runs these and the `openapi-schema`
-job on pushes and pull requests to `main` and `dev`. Federation tests start
+CI (`.github/workflows/lint-and-test.yml`) runs these, except the schema lock
+check, and the `openapi-schema` job on pushes and pull requests to `main` and
+`dev`. Federation tests start
 their remote peers on ephemeral loopback ports.
 
 Each layer tests over its own store. `kernel` tests the aggregates as pure
@@ -264,12 +339,21 @@ contract tests (`server/tests/openapi.rs`, `server/tests/quick_reaction.rs`),
 `server/tests/persistence.rs` and the tests of `server/tests/process.rs` that
 start the binary. `InMemoryStore` appears nowhere in `server`.
 
-Those tests use the server `SHUTTLEPUB_TEST_DATABASE_URL` names if it is set,
-and otherwise start one PostgreSQL container with Docker (testcontainers)
-shared by the tests of a test binary, and a helper process (`sh` and the
-`docker` CLI) removes it once the binary has exited. Each test creates a
-database of its own on it. When neither is available those tests fail rather
-than pass.
+Those tests use the server `SHUTTLEPUB_TEST_DATABASE_URL` names if it is set.
+Otherwise they use one PostgreSQL container named `shuttlepub-test-postgres`,
+through the `docker` CLI, shared by every test process (`cargo nextest` runs
+each test in a process of its own): a process uses the container if it runs
+the pinned image, and otherwise removes it and starts it anew; when several
+start it at once, one does and the others wait for it. The container is left
+running after the tests, for the next run to use; remove it with
+`docker rm --force --volumes shuttlepub-test-postgres`. Each test creates a
+database of its own on the server (`shuttlepub_test_<unix seconds>_<uuid>`)
+and removes it when it ends; the databases an interrupted run left behind are
+removed by a later run once they are more than an hour old. When neither the
+URL nor Docker is available those tests fail rather than pass. The systems the
+in-process tests build stop their processes after 500 ms
+(`TEST_IDLE_TIMEOUT` in `server/tests/support/postgres.rs`) rather than
+`main`'s 5 minutes.
 
 Test names carry the check they cover: in `server/tests/federation.rs`,
 `f01_`..`f12_` are the Follow checks above, `r01_`..`r09_` the recording and
@@ -277,7 +361,13 @@ Accept delivery of a Follow, `n01_`..`n09_` the Create checks, and `order_`
 which answer wins when one request fails several checks;
 `server/tests/persistence.rs` takes `r01_`, `n01_` and `r06_` (restart) through
 the binary to PostgreSQL, and `server/tests/process.rs` covers startup (`r07_`,
-`r08_`).
+`r08_`). In `server/tests/idle_timeout.rs`, `i01_`..`i05_` are the aggregates
+and the Accept delivery stopping on their idle timeout and working again; in
+`server/tests/test_database.rs`, `p03_` and `p04_` are the removal of a test's
+database and of the ones runs left behind. `server/tests/shutdown.rs` covers
+the end on the shutdown signal:
+`serving_ends_on_the_signal_with_every_process_of_the_system_stopped` and
+`a_request_in_flight_at_the_signal_is_answered_before_the_system_shuts_down`.
 
 ## OpenAPI contract (`/api/v1`)
 

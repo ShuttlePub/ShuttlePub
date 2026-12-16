@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use nitinol::contract::{Codec, Event};
+use nitinol::contract::{Codec, Event, Format, MediaType};
 use serde::{Deserialize, Serialize, de::Error as _};
 
 use crate::id::{ActivityId, ActorId};
@@ -24,6 +24,12 @@ pub enum ProducerEvent {
 /// Writes a `ProducerEvent` as JSON. The shape is `StoredProducerEvent`'s and
 /// is part of what is stored: changing it makes stored events unreadable.
 pub struct ProducerCodec;
+
+/// The stored bytes are JSON; nitinol records this with every row and checks
+/// it before decoding.
+impl Format for ProducerCodec {
+    const CONTENT_TYPE: MediaType = MediaType::new("application/json");
+}
 
 impl Codec<ProducerEvent> for ProducerCodec {
     type Error = serde_json::Error;

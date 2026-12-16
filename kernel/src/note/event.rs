@@ -1,7 +1,7 @@
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use nitinol::contract::{Codec, Event};
+use nitinol::contract::{Codec, Event, Format, MediaType};
 use serde::{Deserialize, Serialize, de::Error as _};
 
 use crate::id::{ActivityId, ActorId};
@@ -26,6 +26,12 @@ pub enum NoteEvent {
 /// Writes a `NoteEvent` as JSON. The shape is `StoredNoteEvent`'s and is part
 /// of what is stored: changing it makes stored events unreadable.
 pub struct NoteCodec;
+
+/// The stored bytes are JSON; nitinol records this with every row and checks
+/// it before decoding.
+impl Format for NoteCodec {
+    const CONTENT_TYPE: MediaType = MediaType::new("application/json");
+}
 
 impl Codec<NoteEvent> for NoteCodec {
     type Error = serde_json::Error;

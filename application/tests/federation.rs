@@ -25,11 +25,11 @@ use kernel::{
     id::{ActivityId, ActorId},
     intake::RemoteActor,
     note::{Note, NoteEvent, ReceiveNote},
-    producer::{Accept, AcceptFederation, ProducerEvent},
+    producer::{Accept, AcceptFederation, IsAccepted, Producer, ProducerEvent},
 };
 use nitinol::{
     contract::{Codec, Event},
-    eventsource::{AskError, system::EventSourceSystem},
+    eventsource::{AskError, ExecError, system::EventSourceSystem},
     persistence::{
         LoadQuery, LoadedEvent,
         provider::{PersistenceProvider, Store},
@@ -165,10 +165,22 @@ impl Fakes {
         resolved: Result<RemoteActor, KernelError>,
         delivered: Result<(), KernelError>,
     ) -> TestResult<Self> {
+        Self::on_processes(ProcessSystem::new().await, store, resolved, delivered).await
+    }
+
+    /// Fakes whose aggregates run on `processes`, so a test can choose the
+    /// idle timeout they stop on.
+    async fn on_processes(
+        processes: ProcessSystem,
+        store: InMemoryStore,
+        resolved: Result<RemoteActor, KernelError>,
+        delivered: Result<(), KernelError>,
+    ) -> TestResult<Self> {
         let local = LocalActor::new(Url::parse(LOCAL)?, "local pem").map_err(unexpected)?;
-        let system = EventSourceSystem::builder(ProcessSystem::new().await)
+        let system = EventSourceSystem::builder(processes)
             .with_persistence(PersistenceProvider::new(store.clone()))
-            .build();
+            .build()
+            .await;
         Ok(Self {
             local: FakeLocal(local),
             resolver: FakeResolver {
@@ -513,6 +525,82 @@ async fn note_whose_first_write_collides_is_known_and_recorded_once() -> TestRes
     // Then it succeeds, and the Note is recorded once.
     outcome.map_err(unexpected)?;
     assert_eq!(late.recorded::<NoteEvent>().await?.len(), 1);
+    Ok(())
+}
+
+// ----------------------------------------------------------- idle timeout ----
+
+/// Short enough for a test to outwait, long enough that the commands of one
+/// step all reach the same activation.
+const SHORT_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Waits until the producer `actor` belongs to has stopped on its idle
+/// timeout: a query sent to it then reaches no activation.
+///
+/// Every query that does reach it restarts its idle timer, so probing faster
+/// than the timeout would keep it alive; the probes are spaced twice the
+/// timeout apart. The probe that sees the stop drops the stopped activation
+/// from the system, as any dispatch that fails to reach one does.
+async fn wait_until_producer_stopped(fakes: &Fakes, actor: &str) -> TestResult {
+    let id = Producer::aggregate_id(&ActorId::parse(actor).map_err(unexpected)?);
+    let deadline = tokio::time::Instant::now() + REACTION_DEADLINE;
+    loop {
+        tokio::time::sleep(SHORT_IDLE_TIMEOUT * 2).await;
+        match fakes
+            .system
+            .aggregate_proxy::<Producer>(id.clone())
+            .exec(IsAccepted)
+            .await
+        {
+            Err(ExecError::Send(_)) => return Ok(()),
+            Ok(_) if tokio::time::Instant::now() < deadline => {}
+            Ok(_) => {
+                return Err(format!(
+                    "the producer of {actor} did not stop within {REACTION_DEADLINE:?}"
+                )
+                .into());
+            }
+            Err(error) => return Err(format!("probing {actor}: {error:?}").into()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn producer_stopped_on_its_idle_timeout_still_answers_that_it_is_accepted() -> TestResult {
+    // Given two accepted services on a system whose aggregates stop when idle,
+    // and the second one, accepted last, seen to have stopped: the first one,
+    // idle for longer, has stopped too, and nothing has dispatched to it since.
+    let processes = ProcessSystem::builder()
+        .with_default_idle_timeout(SHORT_IDLE_TIMEOUT)
+        .build()
+        .await;
+    let fakes =
+        Fakes::on_processes(processes, InMemoryStore::default(), Ok(follower()?), Ok(())).await?;
+    let other = "https://other.example/actor";
+    fakes
+        .accept_federation(federation_of(FOLLOWER, FOLLOWER_INBOX, FOLLOW_ID)?)
+        .await
+        .map_err(unexpected)?;
+    fakes
+        .accept_federation(federation_of(
+            other,
+            "https://other.example/inbox",
+            "https://other.example/follows/1",
+        )?)
+        .await
+        .map_err(unexpected)?;
+    wait_until_producer_stopped(&fakes, other).await?;
+
+    // When the first service is asked about.
+    let accepted = fakes
+        .is_accepted(&ActorId::parse(FOLLOWER).map_err(unexpected)?)
+        .await;
+
+    // Then its stopped producer is replayed and answers as before it stopped.
+    assert!(
+        accepted.map_err(unexpected)?,
+        "the stopped producer forgot the federation"
+    );
     Ok(())
 }
 

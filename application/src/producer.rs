@@ -3,7 +3,7 @@ use kernel::{
     id::ActorId,
     producer::{AcceptFederation, IsAccepted, Producer, RecordAcceptDelivered, RecordAcceptFailed},
 };
-use nitinol::eventsource::{AggregateProxy, RetryPolicy};
+use nitinol::eventsource::{AggregateProxy, ExecError, RetryPolicy};
 
 use crate::{ApplicationError, eventsource::DependOnEventSourceSystem};
 
@@ -29,10 +29,15 @@ pub trait ProducerService: DependOnEventSourceSystem {
         actor: &ActorId,
     ) -> impl Future<Output = Result<bool, Report<ApplicationError>>> + Send {
         async move {
-            producer(self, actor)
-                .exec(IsAccepted)
-                .await
-                .change_context(ApplicationError::Internal)
+            let producer = producer(self, actor);
+            match producer.exec(IsAccepted).await {
+                // An aggregate stopped on its idle timeout stays registered
+                // until a dispatch fails to reach it; that failure drops it,
+                // so asking again replays the aggregate.
+                Err(ExecError::Send(_)) => producer.exec(IsAccepted).await,
+                outcome => outcome,
+            }
+            .change_context(ApplicationError::Internal)
         }
     }
 

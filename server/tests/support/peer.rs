@@ -21,6 +21,7 @@ use rsa::{
     pkcs8::{EncodePublicKey, LineEnding},
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::wait::{REACTION_DEADLINE, eventually};
 
@@ -201,6 +202,37 @@ pub async fn spawn_peer_with_inbox(
     actor: impl FnOnce(&str) -> Result<ActorReply, Box<dyn Error>>,
     inbox: InboxReply,
 ) -> Result<Peer, Box<dyn Error>> {
+    spawn(actor, inbox, None).await
+}
+
+/// Holds each `GET /actor` its peer answers, once counted, until
+/// [`open`](Self::open) is called or the gate is dropped. Keeps a request the
+/// local application makes while resolving the peer's actor in flight.
+pub struct ActorGate(watch::Sender<bool>);
+
+impl ActorGate {
+    pub fn open(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// A valid peer whose `GET /actor` answers only once its gate is opened.
+pub async fn held_peer() -> Result<(Peer, ActorGate), Box<dyn Error>> {
+    let (open, opened) = watch::channel(false);
+    let peer = spawn(
+        |origin| Ok(ActorReply::json(&actor_document(origin)?)?),
+        InboxReply::Status(StatusCode::ACCEPTED),
+        Some(opened),
+    )
+    .await?;
+    Ok((peer, ActorGate(open)))
+}
+
+async fn spawn(
+    actor: impl FnOnce(&str) -> Result<ActorReply, Box<dyn Error>>,
+    inbox: InboxReply,
+    gate: Option<watch::Receiver<bool>>,
+) -> Result<Peer, Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let reply = actor(&origin)?;
@@ -215,7 +247,15 @@ pub async fn spawn_peer_with_inbox(
                 move || {
                     log.actor_fetches.fetch_add(1, Ordering::SeqCst);
                     let reply = reply.clone();
-                    async move { reply }
+                    let gate = gate.clone();
+                    async move {
+                        if let Some(mut gate) = gate {
+                            // A dropped gate releases the fetch as opening it
+                            // does: nothing is left to hold it for.
+                            let _ = gate.wait_for(|open| *open).await;
+                        }
+                        reply
+                    }
                 }
             }),
         )

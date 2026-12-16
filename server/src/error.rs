@@ -22,8 +22,6 @@ pub enum ServerError {
     Bind,
     #[error("the HTTP server failed")]
     Serve,
-    #[error("the Accept delivery could not be stopped")]
-    Reaction,
 }
 
 /// Error answer of the ActivityPub endpoints: the status with

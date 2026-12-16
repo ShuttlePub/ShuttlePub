@@ -58,7 +58,7 @@ use support::{
         ActorReply, Peer, actor_document, padded_json, peer_serving, peer_with_broken_public_key,
         spawn_peer, unresponsive_peer, valid_peer,
     },
-    postgres::TestDatabase,
+    postgres::{TEST_IDLE_TIMEOUT, TestDatabase},
     signing::{InboxRequest, REQUIRED_COMPONENTS, Sha256Hasher, Signing, sign, signed},
     wait::{REACTION_DEADLINE, eventually},
 };
@@ -137,7 +137,7 @@ async fn local_app(vars: &[(&str, &str)]) -> Result<LocalApp, String> {
         .connect()
         .await
         .map_err(|error| error.to_string())?;
-    let system = server::database::event_source_system(pool.clone())
+    let system = server::database::event_source_system(pool.clone(), TEST_IDLE_TIMEOUT)
         .await
         .map_err(|error| format!("{error:?}"))?;
     let handler = Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?;

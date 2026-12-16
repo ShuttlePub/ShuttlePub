@@ -12,7 +12,7 @@ use kernel::{
     id::{ActivityId, ActorId},
     note::{Note, NoteEvent, ReceiveNote},
 };
-use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event};
+use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event, Format};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type NoteCodec = <NoteEvent as Event>::Codec;
@@ -93,6 +93,17 @@ fn note_events_are_stored_under_the_shuttlepub_note_family() {
     assert_eq!(event_type.family().as_str(), "shuttlepub.note.v1");
     assert_eq!(event_type.type_name().as_str(), "NoteEvent");
     assert_eq!(event_type.to_string(), "shuttlepub.note.v1.NoteEvent");
+}
+
+#[test]
+fn note_events_are_stored_as_json_at_revision_1() {
+    // A journal row carries both, and reading a row back checks them against
+    // the declaration, so they belong to the stored format.
+    assert_eq!(
+        <NoteCodec as Format>::CONTENT_TYPE.as_str(),
+        "application/json"
+    );
+    assert_eq!(<NoteEvent as Event>::REVISION, 1);
 }
 
 #[test]
