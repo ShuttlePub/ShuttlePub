@@ -4,6 +4,10 @@
 # bodies makes `niti lock check` fail when they change, so that whoever
 # changes them decides whether the revision has to be raised.
 #
+# `stored_id` and `stored_follow` are hashed too: the `TryFrom` conversions
+# call them to decide which stored ids decode, so a change to them changes
+# which stored bytes are read back as events.
+#
 # The serde attributes of the `Stored*` types are not part of these bodies;
 # the kernel tests that pin the stored JSON catch a change of them.
 [lock]
@@ -12,8 +16,10 @@ functions = [
   "kernel::note::event::<impl nitinol::contract::Codec for NoteCodec>::decode",
   "kernel::note::event::<impl core::convert::From for StoredNoteEvent>::from",
   "kernel::note::event::<impl core::convert::TryFrom for NoteEvent>::try_from",
+  "kernel::note::event::stored_id",
   "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::encode",
   "kernel::producer::event::<impl nitinol::contract::Codec for ProducerCodec>::decode",
   "kernel::producer::event::<impl core::convert::From for StoredProducerEvent>::from",
   "kernel::producer::event::<impl core::convert::TryFrom for ProducerEvent>::try_from",
+  "kernel::producer::event::stored_follow",
 ]

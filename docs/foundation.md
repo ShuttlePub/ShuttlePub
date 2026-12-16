@@ -346,11 +346,27 @@ each test in a process of its own): a process uses the container if it runs
 the pinned image, and otherwise removes it and starts it anew; when several
 start it at once, one does and the others wait for it. The container is left
 running after the tests, for the next run to use; remove it with
-`docker rm --force --volumes shuttlepub-test-postgres`. Each test creates a
-database of its own on the server (`shuttlepub_test_<unix seconds>_<uuid>`)
-and removes it when it ends; the databases an interrupted run left behind are
-removed by a later run once they are more than an hour old. When neither the
-URL nor Docker is available those tests fail rather than pass. The systems the
+`docker rm --force --volumes shuttlepub-test-postgres`. Its health check runs
+every 250 ms while it starts and every 30 s after that.
+The server runs with `fsync`, `full_page_writes` and `synchronous_commit` off:
+dropping a database waits for a checkpoint of the whole server, which with
+the defaults took one to five seconds while the tests of a run wrote in
+parallel. A container of this name started without these settings is
+replaced, as one of another image is, so the first run after a change of them
+ends the runs that use the old container; a server named by
+`SHUTTLEPUB_TEST_DATABASE_URL` keeps its own settings, and a test that needs
+its database removed within a second may not meet that bound on one that
+flushes to disk.
+Each test creates a database of its own on the server
+(`shuttlepub_test_<unix seconds>_<uuid>`). When it ends, it stops the
+application it started (the Accept delivery, then the event-sourcing system,
+or the binary) and then removes the database with `TestDatabase::remove`,
+which closes the test's connections before dropping it. A test that does not
+call it, or that fails before it, has its database removed when the
+`TestDatabase` is dropped, which waits for the server for at most a second
+and otherwise leaves the server to finish. The databases an interrupted run
+left behind are removed by a later run once they are more than an hour old.
+When neither the URL nor Docker is available those tests fail rather than pass. The systems the
 in-process tests build stop their processes after 500 ms
 (`TEST_IDLE_TIMEOUT` in `server/tests/support/postgres.rs`) rather than
 `main`'s 5 minutes.
@@ -364,7 +380,9 @@ the binary to PostgreSQL, and `server/tests/process.rs` covers startup (`r07_`,
 `r08_`). In `server/tests/idle_timeout.rs`, `i01_`..`i05_` are the aggregates
 and the Accept delivery stopping on their idle timeout and working again; in
 `server/tests/test_database.rs`, `p03_` and `p04_` are the removal of a test's
-database and of the ones runs left behind. `server/tests/shutdown.rs` covers
+database and of the ones runs left behind, and `server/tests/database_removal.rs`
+holds only the test that an application whose Accept delivery ran is closed,
+its database removed, within a second. `server/tests/shutdown.rs` covers
 the end on the shutdown signal:
 `serving_ends_on_the_signal_with_every_process_of_the_system_stopped` and
 `a_request_in_flight_at_the_signal_is_answered_before_the_system_shuts_down`.

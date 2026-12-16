@@ -9,14 +9,17 @@
 //! fails: a test that needs a database never passes without one.
 //!
 //! Each test gets a database of its own on that server, so tests that run in
-//! parallel never read each other's events. It is removed when the test drops
-//! its [`TestDatabase`]. A test that was interrupted leaves its database
-//! behind; the first test of a later process removes the ones made more than
-//! an hour ago, which no test still running can own.
+//! parallel never read each other's events. A test that has stopped its
+//! application removes it with [`TestDatabase::remove`]; one dropped without
+//! that is removed by its `Drop`, which does not hold the test up for long.
+//! A test that was interrupted leaves its database behind; the first test of
+//! a later process removes the ones made more than an hour ago, which no test
+//! still running can own.
 
 use std::{
     error::Error,
     process::{Command, Output},
+    sync::{Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -52,8 +55,34 @@ const CONTAINER_POLL: Duration = Duration::from_millis(250);
 
 const DATABASE_PREFIX: &str = "shuttlepub_test_";
 
-/// How long dropping a [`TestDatabase`] waits for the server to remove it.
-const DROP_WAIT: Duration = Duration::from_secs(10);
+/// What the shared container's server runs with. The server waits for a
+/// checkpoint of the whole cluster for every database it removes, which
+/// flushes to disk what every other test has written; with the default
+/// settings that took 1 to 5 seconds while the tests of a run wrote in
+/// parallel, and a test's database cannot be removed within a second then.
+/// A test database holds nothing worth keeping across a crash, so the server
+/// does not flush to disk. A container of this name running another command
+/// is replaced, as one of another image is.
+const SERVER_ARGS: [&str; 6] = [
+    "-c",
+    "fsync=off",
+    "-c",
+    "full_page_writes=off",
+    "-c",
+    "synchronous_commit=off",
+];
+
+/// How long dropping a [`TestDatabase`] that was not removed waits for the
+/// server to remove it. On the shared container, removing a database takes a
+/// small part of this even while other tests write; past the bound, which a
+/// server named by `SHUTTLEPUB_TEST_DATABASE_URL` that flushes to disk may
+/// reach, the server finishes on its own.
+const DROP_WAIT: Duration = Duration::from_secs(1);
+
+/// How often the shared container's health check runs once it has started.
+/// While it starts, the check runs every [`CONTAINER_POLL`], as often as a
+/// process looks at it.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Age past which a test database is one a run left behind.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -63,12 +92,16 @@ const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
 static SERVER_URL: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 
 /// A database of its own for one test, on the server this run reaches;
-/// removed from the server when dropped.
+/// removed from the server by [`remove`](Self::remove), or else when dropped.
 pub struct TestDatabase {
     server_url: String,
     name: String,
     url: String,
     pool: PgPool,
+    /// The pools [`connect`](Self::connect) handed out, closed by
+    /// [`remove`](Self::remove) before the database goes.
+    handed_out: Mutex<Vec<PgPool>>,
+    removed: bool,
 }
 
 impl TestDatabase {
@@ -95,6 +128,8 @@ impl TestDatabase {
             name,
             url,
             pool,
+            handed_out: Mutex::new(Vec::new()),
+            removed: false,
         })
     }
 
@@ -115,9 +150,16 @@ impl TestDatabase {
     /// Connects the application to this database the way `main` does, which
     /// also migrates it.
     pub async fn connect(&self) -> Result<PgPool, Box<dyn Error>> {
-        Ok(server::database::connect(&self.url)
+        let pool = server::database::connect(&self.url)
             .await
-            .map_err(|error| format!("{error:?}"))?)
+            .map_err(|error| format!("{error:?}"))?;
+        // A push cannot leave the list half changed, so a panic elsewhere
+        // while it was locked leaves nothing to distrust in it.
+        self.handed_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(pool.clone());
+        Ok(pool)
     }
 
     /// The event-sourcing system over this database, built the way `main`
@@ -173,14 +215,38 @@ impl TestDatabase {
         )
         .await
     }
+
+    /// Removes the database from the server, after closing every pool
+    /// [`connect`](Self::connect) handed out and the one this keeps.
+    ///
+    /// Call it once the application on this database has stopped: closing a
+    /// pool waits for the connections in use to be given back, and an
+    /// application still running may take them again. It runs on the test's
+    /// runtime, so a connection part way through its handshake finishes it
+    /// rather than keeping the server from removing the database. When the
+    /// removal fails, dropping what is left tries again.
+    pub async fn remove(mut self) -> Result<(), Box<dyn Error>> {
+        let handed_out = std::mem::take(
+            self.handed_out
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for pool in handed_out {
+            pool.close().await;
+        }
+        self.pool.close().await;
+        drop_database(&self.server_url, &self.name).await?;
+        self.removed = true;
+        Ok(())
+    }
 }
 
 impl Drop for TestDatabase {
-    /// Removes the database, even while the application still holds
-    /// connections to it, and waits up to [`DROP_WAIT`] for the server to
-    /// finish. The test's own runtime may be the one this runs on and cannot
-    /// be blocked on, so the removal runs on a runtime of its own on another
-    /// thread.
+    /// Removes the database when [`remove`](TestDatabase::remove) has not,
+    /// even while the application still holds connections to it, and waits
+    /// up to [`DROP_WAIT`] for the server to finish. The test's own runtime
+    /// may be the one this runs on and cannot be blocked on, so the removal
+    /// runs on a runtime of its own on another thread.
     ///
     /// The wait is bounded because the server does not finish a
     /// `DROP DATABASE` while any connection is part way through its
@@ -189,6 +255,9 @@ impl Drop for TestDatabase {
     /// goes on with the statement sent; the server finishes it once the
     /// test's runtime has carried on or closed its connections.
     fn drop(&mut self) {
+        if self.removed {
+            return;
+        }
         let server_url = self.server_url.clone();
         let name = self.name.clone();
         let (sender, removed) = std::sync::mpsc::channel();
@@ -331,15 +400,17 @@ struct Container {
     id: String,
     status: String,
     image: String,
+    /// The arguments the container's server was started with.
+    command: Vec<String>,
     /// `None` for a container run without a health check.
     health: Option<String>,
 }
 
 /// The URL of the server in the container `CONTAINER_NAME`, once it is ready.
 ///
-/// A container that runs the pinned image is used as it is, and one of it
-/// that was created but not started is started. Any other one — stopped, of
-/// another image, unhealthy, without a health check, or failing to start — is
+/// A container that runs the pinned image with [`SERVER_ARGS`] is used as it
+/// is, and one of it that was created but not started is started. Any other
+/// one — stopped, of another image or command, unhealthy, without a health check, or failing to start — is
 /// removed by its id and the container started anew. Processes that race to
 /// start it all try; Docker lets one have the name, and the others wait for
 /// that one to be ready. A container is only ever removed by the id it was
@@ -360,7 +431,7 @@ async fn shared_container() -> Result<String, Box<dyn Error>> {
             tokio::time::sleep(CONTAINER_POLL).await;
             continue;
         }
-        if container.image != POSTGRES_IMAGE {
+        if container.image != POSTGRES_IMAGE || container.command != SERVER_ARGS {
             remove(&container.id).await?;
             continue;
         }
@@ -402,19 +473,39 @@ fn failure(what: &str, output: &Output) -> Box<dyn Error> {
     .into()
 }
 
+/// The container `CONTAINER_NAME`, or `None` when there is none.
+///
+/// `docker inspect` fails the same way, with the same output, for a container
+/// that is not there and for a daemon it cannot reach; only its message,
+/// which is not a contract, tells them apart. So a failure is looked at again
+/// by listing the containers of that name, which succeeds with none listed
+/// only when there is none. One listed there was made by another process
+/// between the two looks, starting the container at the same time, so it is
+/// inspected once more for this process to wait on it; a second failure is a
+/// failure.
 async fn inspect() -> Result<Option<Container>, Box<dyn Error>> {
-    let output = docker(vec![
-        "inspect".into(),
-        "--type".into(),
-        "container".into(),
-        CONTAINER_NAME.into(),
-    ])
-    .await?;
+    let mut output = docker_inspect().await?;
     if !output.status.success() {
-        if String::from_utf8_lossy(&output.stderr).contains("No such container") {
+        let listed = docker(vec![
+            "container".into(),
+            "ls".into(),
+            "--all".into(),
+            "--quiet".into(),
+            "--no-trunc".into(),
+            "--filter".into(),
+            format!("name=^/{CONTAINER_NAME}$"),
+        ])
+        .await?;
+        if !listed.status.success() {
+            return Err(failure("docker inspect", &output));
+        }
+        if listed.stdout.trim_ascii().is_empty() {
             return Ok(None);
         }
-        return Err(failure("docker inspect", &output));
+        output = docker_inspect().await?;
+        if !output.status.success() {
+            return Err(failure("docker inspect", &output));
+        }
     }
     let inspected: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let container = &inspected[0];
@@ -428,40 +519,71 @@ async fn inspect() -> Result<Option<Container>, Box<dyn Error>> {
         id: field("/Id").ok_or("docker inspect reported no container id")?,
         status: field("/State/Status").ok_or("docker inspect reported no container status")?,
         image: field("/Config/Image").ok_or("docker inspect reported no container image")?,
+        command: container
+            .pointer("/Config/Cmd")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("docker inspect reported no container command")?
+            .iter()
+            .map(|argument| argument.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or("docker inspect reported a container command that is not text")?,
         health: field("/State/Health/Status"),
     }))
 }
 
+async fn docker_inspect() -> Result<Output, Box<dyn Error>> {
+    docker(vec![
+        "inspect".into(),
+        "--type".into(),
+        "container".into(),
+        CONTAINER_NAME.into(),
+    ])
+    .await
+}
+
 /// Starts the container. Losing the name to another process that started it
-/// first is not a failure: that process's container is the one to use.
+/// first is not a failure: that process's container is the one to use, and
+/// a failed `docker run` is taken for that when a container has the name.
+///
+/// The health check runs every [`CONTAINER_POLL`] while the container starts,
+/// for the processes waiting on it, and every [`HEALTH_INTERVAL`] once it has
+/// started, so a container left running between runs is not checked several
+/// times a second.
 async fn run() -> Result<(), Box<dyn Error>> {
     let args = [
-        "run",
-        "--detach",
-        "--name",
-        CONTAINER_NAME,
-        "--env",
-        "POSTGRES_USER=postgres",
-        "--env",
-        "POSTGRES_PASSWORD=postgres",
-        "--env",
-        "POSTGRES_DB=postgres",
-        "--publish",
-        "127.0.0.1::5432",
+        "run".to_owned(),
+        "--detach".to_owned(),
+        "--name".to_owned(),
+        CONTAINER_NAME.to_owned(),
+        "--env".to_owned(),
+        "POSTGRES_USER=postgres".to_owned(),
+        "--env".to_owned(),
+        "POSTGRES_PASSWORD=postgres".to_owned(),
+        "--env".to_owned(),
+        "POSTGRES_DB=postgres".to_owned(),
+        "--publish".to_owned(),
+        "127.0.0.1::5432".to_owned(),
         // The official image first runs a temporary server on a unix socket
         // only; TCP readiness is what tells the real server apart.
-        "--health-cmd",
-        "pg_isready -h localhost -p 5432 -U postgres",
-        "--health-interval",
-        "250ms",
-        "--health-timeout",
-        "5s",
-        "--health-retries",
-        "240",
-        POSTGRES_IMAGE,
-    ];
-    let output = docker(args.map(str::to_owned).to_vec()).await?;
-    if output.status.success() || String::from_utf8_lossy(&output.stderr).contains("Conflict") {
+        "--health-cmd".to_owned(),
+        "pg_isready -h localhost -p 5432 -U postgres".to_owned(),
+        "--health-start-period".to_owned(),
+        format!("{}s", CONTAINER_DEADLINE.as_secs()),
+        "--health-start-interval".to_owned(),
+        format!("{}ms", CONTAINER_POLL.as_millis()),
+        "--health-interval".to_owned(),
+        format!("{}s", HEALTH_INTERVAL.as_secs()),
+        "--health-timeout".to_owned(),
+        "5s".to_owned(),
+        "--health-retries".to_owned(),
+        "3".to_owned(),
+        POSTGRES_IMAGE.to_owned(),
+    ]
+    .into_iter()
+    .chain(SERVER_ARGS.map(str::to_owned))
+    .collect::<Vec<_>>();
+    let output = docker(args).await?;
+    if output.status.success() || inspect().await?.is_some() {
         return Ok(());
     }
     Err(failure("docker run", &output))
@@ -478,7 +600,9 @@ async fn start(id: &str) -> Result<bool, Box<dyn Error>> {
 
 /// Removes the container `id`; one already gone, or that another process is
 /// removing, counts as removed: either way the name is about to be free, and
-/// the caller looks at the container again.
+/// the caller looks at the container again. A failed `docker rm` is taken
+/// for one of those when the name, looked at again, is not held by `id` or
+/// is held by `id` being removed.
 async fn remove(id: &str) -> Result<(), Box<dyn Error>> {
     let output = docker(vec![
         "rm".into(),
@@ -487,14 +611,14 @@ async fn remove(id: &str) -> Result<(), Box<dyn Error>> {
         id.into(),
     ])
     .await?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.success()
-        || stderr.contains("No such container")
-        || stderr.contains("is already in progress")
-    {
+    if output.status.success() {
         return Ok(());
     }
-    Err(failure("docker rm", &output))
+    match inspect().await? {
+        None => Ok(()),
+        Some(container) if container.id != id || container.status == "removing" => Ok(()),
+        Some(_) => Err(failure("docker rm", &output)),
+    }
 }
 
 async fn url_of(id: &str) -> Result<String, Box<dyn Error>> {

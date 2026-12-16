@@ -75,7 +75,8 @@ async fn r01_follow_reaches_postgres_as_federation_and_delivered_accept() -> Tes
     peer.wait_for_deliveries(1).await?;
     database.wait_for_recorded(PRODUCER, 2).await?;
     assert_eq!(peer.deliveries()?.len(), 1);
-    Ok(())
+    drop(server);
+    database.remove().await
 }
 
 #[tokio::test]
@@ -95,7 +96,8 @@ async fn n01_public_note_reaches_postgres_once() -> TestResult {
     // Then PostgreSQL holds one "note received" event.
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(database.recorded(NOTE).await?, 1);
-    Ok(())
+    drop(server);
+    database.remove().await
 }
 
 #[tokio::test]
@@ -147,5 +149,6 @@ async fn r06_restart_on_the_same_database_keeps_federation_notes_and_sent_accept
     other.wait_for_deliveries(1).await?;
     database.wait_for_recorded(PRODUCER, 4).await?;
     assert_eq!(peer.deliveries()?.len(), 1);
-    Ok(())
+    drop(after);
+    database.remove().await
 }

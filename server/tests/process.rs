@@ -54,7 +54,8 @@ async fn binary_serves_default_actor_and_rejects_unsigned_inbox() -> TestResult 
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
-    Ok(())
+    drop(server);
+    database.remove().await
 }
 
 #[tokio::test]
@@ -86,7 +87,8 @@ async fn r07_binary_starts_on_an_empty_database_and_again_on_the_same_one() -> T
     // Then both starts serve requests.
     assert_eq!(first_status, reqwest::StatusCode::OK);
     assert_eq!(actor_status(&second).await?, reqwest::StatusCode::OK);
-    Ok(())
+    drop(second);
+    database.remove().await
 }
 
 // ------------------------------------------------------------------------ R8 ----

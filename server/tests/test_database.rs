@@ -9,7 +9,9 @@ mod support;
 
 use std::{
     error::Error,
-    time::{Duration, SystemTime},
+    io::{Read as _, Write as _},
+    net::TcpStream,
+    time::{Duration, Instant, SystemTime},
 };
 
 use nitinol::sqlx::sqlx::{self, AssertSqlSafe, Executor as _, PgPool, postgres::PgPoolOptions};
@@ -58,6 +60,58 @@ async fn drop_database(admin: &PgPool, name: &str) -> TestResult {
     Ok(())
 }
 
+/// A connection to the database `name` that the server has asked to
+/// authenticate and that never answers. Until the server gives up on it, the
+/// server does not finish removing that database: the state a connection the
+/// application opens on the test's runtime is left in while that runtime is
+/// held up.
+async fn connection_stalled_in_its_handshake(
+    server_url: &str,
+    name: &str,
+) -> Result<TcpStream, Box<dyn Error>> {
+    let url = reqwest::Url::parse(server_url)?;
+    let host = url
+        .host_str()
+        .ok_or("the test server URL names no host")?
+        .to_owned();
+    let port = url.port().ok_or("the test server URL names no port")?;
+    let mut parameters = Vec::new();
+    for (key, value) in [("user", url.username()), ("database", name)] {
+        parameters.extend_from_slice(key.as_bytes());
+        parameters.push(0);
+        parameters.extend_from_slice(value.as_bytes());
+        parameters.push(0);
+    }
+    parameters.push(0);
+    // A StartupMessage: its length, protocol version 3.0, then the parameters.
+    let length = u32::try_from(8 + parameters.len())?;
+    let mut startup = length.to_be_bytes().to_vec();
+    startup.extend_from_slice(&196_608_u32.to_be_bytes());
+    startup.extend_from_slice(&parameters);
+    Ok(
+        tokio::task::spawn_blocking(move || -> Result<TcpStream, Box<dyn Error + Send + Sync>> {
+            let mut stream = TcpStream::connect((host.as_str(), port))?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.write_all(&startup)?;
+            // An Authentication message: `R`, its length, then the method,
+            // which is 0 only when the server asks for nothing.
+            let mut reply = [0_u8; 9];
+            stream.read_exact(&mut reply)?;
+            let method = u32::from_be_bytes([reply[5], reply[6], reply[7], reply[8]]);
+            if reply[0] != b'R' || method == 0 {
+                return Err(
+                    "the test server did not ask the connection to authenticate, so the \
+                     connection cannot be held part way through its handshake"
+                        .into(),
+                );
+            }
+            Ok(stream)
+        })
+        .await?
+        .map_err(|error| error.to_string())?,
+    )
+}
+
 // ------------------------------------------------------------------------ P3 ----
 
 #[tokio::test]
@@ -82,6 +136,42 @@ async fn p03_a_test_database_is_removed_from_the_server_when_the_test_drops_it()
         async || Ok(!exists(&admin, &name).await?),
     )
     .await
+}
+
+#[tokio::test]
+async fn p03_dropping_a_test_database_does_not_hold_up_the_test_while_the_server_is_kept_waiting()
+-> TestResult {
+    // Given a test's database that the server cannot remove yet: a
+    // connection to it is part way through its handshake and stays so.
+    let database = TestDatabase::create().await?;
+    let name = database.name().to_owned();
+    let admin = admin(database.server_url()).await?;
+    let stalled = connection_stalled_in_its_handshake(database.server_url(), &name).await?;
+
+    // When the test drops it without removing it first.
+    let started = Instant::now();
+    drop(database);
+    let held_for = started.elapsed();
+
+    // Then the test goes on while the server still holds the database, and
+    // the server removes it once the handshake is over.
+    let kept_while_stalled = exists(&admin, &name).await?;
+    drop(stalled);
+    eventually(
+        &format!("{name} being removed after the handshake ended"),
+        REACTION_DEADLINE,
+        async || Ok(!exists(&admin, &name).await?),
+    )
+    .await?;
+    assert!(
+        kept_while_stalled,
+        "the database was gone before the handshake ended, so the server was never kept waiting"
+    );
+    assert!(
+        held_for < Duration::from_secs(2),
+        "dropping the database held the test up for {held_for:?}"
+    );
+    Ok(())
 }
 
 // ------------------------------------------------------------------------ P4 ----
@@ -109,5 +199,5 @@ async fn p04_removing_stale_databases_keeps_those_made_within_the_hour() -> Test
     assert!(current_kept, "the running test's database was removed");
     assert!(young_kept, "a database made 59 minutes ago was removed");
     assert!(!stale_kept, "a database made 61 minutes ago was kept");
-    Ok(())
+    current.remove().await
 }

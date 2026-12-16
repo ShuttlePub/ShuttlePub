@@ -149,7 +149,7 @@ async fn serving_ends_on_the_signal_with_every_process_of_the_system_stopped() -
         tokio::net::TcpStream::connect(address).await.is_err(),
         "{address} still takes connections"
     );
-    Ok(())
+    database.remove().await
 }
 
 #[tokio::test]
@@ -193,5 +193,5 @@ async fn a_request_in_flight_at_the_signal_is_answered_before_the_system_shuts_d
         .await??
         .map_err(|error| format!("{error:?}"))?;
     assert_eq!(system.process_system().state(), SystemState::Stopped);
-    Ok(())
+    database.remove().await
 }

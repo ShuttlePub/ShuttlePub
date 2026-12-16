@@ -24,6 +24,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use application::eventsource::DependOnEventSourceSystem;
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -35,6 +36,10 @@ use http_msgsign_draft::{
     digest::Digest,
     errors::VerificationError,
     sign::{VerifierKey, headers::SignatureInput},
+};
+use nitinol::{
+    eventsource::{Shutdown, system::EventSourceSystem},
+    sqlx::PostgresStore,
 };
 use rsa::{
     RsaPublicKey,
@@ -84,12 +89,14 @@ static LOCAL_KEY: LazyLock<Result<driver::keys::DevelopmentKey, String>> = LazyL
 
 /// The router of an application assembled the way `main` does. Dereferences
 /// to the router, so a test sends requests to it directly; the database is
-/// kept to read back what the application recorded, and `_reaction` keeps the
-/// Accept delivery alive.
+/// kept to read back what the application recorded, and `reaction` keeps the
+/// Accept delivery alive until [`close`](LocalApp::close) stops it with the
+/// `system`.
 struct LocalApp {
     router: Router,
     database: TestDatabase,
-    _reaction: AcceptDeliveryHandle,
+    system: EventSourceSystem<PostgresStore>,
+    reaction: AcceptDeliveryHandle,
 }
 
 impl Deref for LocalApp {
@@ -118,6 +125,15 @@ impl LocalApp {
         )
         .await
     }
+
+    /// Stops the application in the order `server::serve` does, the Accept
+    /// delivery and then the system, and removes its database once nothing
+    /// of it is left to use the database.
+    async fn close(self) -> TestResult {
+        self.reaction.stop().await;
+        self.system.shutdown().await;
+        self.database.remove().await
+    }
 }
 
 /// Assembles the application the way `main` does, reading the settings from
@@ -143,10 +159,12 @@ async fn local_app(vars: &[(&str, &str)]) -> Result<LocalApp, String> {
     let handler = Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?;
     let app = AppModule::new(handler);
     let reaction = delivery::spawn_accept_delivery(&app, PoolTransactions::new(pool)).await;
+    let system = app.event_source_system().clone();
     Ok(LocalApp {
         router: server::router(app),
         database,
-        _reaction: reaction,
+        system,
+        reaction,
     })
 }
 
@@ -324,7 +342,7 @@ async fn actor_document_is_served_as_activity_json_without_a_signature() -> Test
         .as_str()
         .ok_or("publicKeyPem must be a string")?;
     RsaPublicKey::from_public_key_pem(pem)?;
-    Ok(())
+    app.close().await
 }
 
 // --------------------------------------------------------- /inbox methods ----
@@ -348,7 +366,7 @@ async fn inbox_answers_405_to_methods_other_than_post() -> TestResult {
         // Then the method is refused before any signature check.
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} /inbox");
     }
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -368,7 +386,7 @@ async fn inbox_refuses_signed_follow_sent_with_another_method_without_contacting
         assert_eq!(peer.actor_fetches(), 0, "{method} /inbox fetched the actor");
         assert_nothing_delivered(&peer)?;
     }
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F1 ----
@@ -393,7 +411,7 @@ async fn f01_signed_follow_is_answered_202_and_an_accept_reaches_the_remote_inbo
     assert_eq!(accept["type"], "Accept");
     assert_eq!(accept["actor"], LOCAL_ACTOR);
     assert_eq!(accept["object"], follow);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -448,7 +466,7 @@ async fn f01_delivered_accept_is_signed_by_the_published_local_key() -> TestResu
     input
         .verify_request(&request, &verifier)
         .map_err(|error| format!("Accept signature does not verify: {error:?}"))?;
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -481,7 +499,7 @@ async fn f01_each_follow_is_answered_with_its_own_accept_id() -> TestResult {
         assert!(id.starts_with(&prefix), "{id} is not under {prefix}");
     }
     assert_ne!(accepts[0]["id"], accepts[1]["id"]);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F2 ----
@@ -499,7 +517,8 @@ async fn f02_body_over_256_kib_is_rejected_with_413() -> TestResult {
     // Then it is refused before any remote work.
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(peer.actor_fetches(), 0);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -516,7 +535,7 @@ async fn f02_body_of_exactly_256_kib_is_still_accepted() -> TestResult {
     assert_eq!(status, StatusCode::ACCEPTED);
     peer.wait_for_deliveries(1).await?;
     assert_eq!(peer.deliveries()?.len(), 1);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F3 ----
@@ -547,7 +566,8 @@ async fn f03_body_that_is_not_a_follow_is_rejected_with_400() -> TestResult {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
     }
     assert_eq!(peer.actor_fetches(), 0);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -563,7 +583,8 @@ async fn f03_follow_id_that_is_not_a_url_is_rejected_with_400() -> TestResult {
 
     // Then it is a bad request.
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -580,7 +601,8 @@ async fn f03_follow_actor_that_is_not_a_url_is_rejected_with_400() -> TestResult
     // Then it is a bad request and nothing is resolved.
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(peer.actor_fetches(), 0);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F4 ----
@@ -598,7 +620,8 @@ async fn f04_missing_signature_header_is_rejected_with_401() -> TestResult {
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -651,7 +674,8 @@ async fn f04_malformed_signature_header_is_rejected_with_401() -> TestResult {
         // Then it is unauthorized.
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
     }
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -666,7 +690,8 @@ async fn f04_signature_that_does_not_match_is_rejected_with_401() -> TestResult 
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -682,7 +707,8 @@ async fn f04_body_changed_after_signing_is_rejected_with_401() -> TestResult {
 
     // Then the digest mismatch is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F5 ----
@@ -709,7 +735,8 @@ async fn f05_signature_must_cover_all_five_required_components() -> TestResult {
         // Then it is unauthorized.
         assert_eq!(status, StatusCode::UNAUTHORIZED, "without {omitted}");
     }
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F6 ----
@@ -730,7 +757,8 @@ async fn f06_unparseable_date_is_rejected_with_401() -> TestResult {
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -753,7 +781,8 @@ async fn f06_date_more_than_300_seconds_away_is_rejected_with_401() -> TestResul
         // Then it is unauthorized.
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
     }
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -774,7 +803,7 @@ async fn f06_date_within_300_seconds_is_accepted_in_both_directions() -> TestRes
         // Then it is accepted.
         assert_eq!(status, StatusCode::ACCEPTED, "{label}");
     }
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -792,7 +821,8 @@ async fn f06_missing_date_is_rejected_with_401() -> TestResult {
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F7 ----
@@ -813,7 +843,8 @@ async fn f07_algorithm_other_than_rsa_sha256_is_rejected_with_401() -> TestResul
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F8 ----
@@ -834,7 +865,8 @@ async fn f08_key_id_other_than_the_actor_public_key_id_is_rejected_with_401() ->
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ F9 ----
@@ -855,7 +887,8 @@ async fn f09_fetched_actor_with_another_id_is_rejected_with_401() -> TestResult 
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -872,7 +905,8 @@ async fn f09_public_key_owned_by_another_actor_is_rejected_with_401() -> TestRes
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ----------------------------------------------------------------------- F10 ----
@@ -890,7 +924,8 @@ async fn f10_follow_of_another_object_is_rejected_with_401() -> TestResult {
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -909,7 +944,8 @@ async fn f10_host_other_than_the_local_actor_host_is_rejected_with_401() -> Test
 
     // Then it is unauthorized.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -937,7 +973,7 @@ async fn f10_host_comparison_includes_the_port() -> TestResult {
     // Then only the exact host and port is accepted.
     assert_eq!(rejected, StatusCode::UNAUTHORIZED);
     assert_eq!(accepted, StatusCode::ACCEPTED);
-    Ok(())
+    app.close().await
 }
 
 // ----------------------------------------------------------------------- F11 ----
@@ -954,7 +990,8 @@ async fn f11_actor_on_an_unlisted_origin_is_rejected_with_403() -> TestResult {
     // Then it is forbidden without contacting the peer.
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(peer.actor_fetches(), 0);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -971,7 +1008,8 @@ async fn f11_actor_inbox_on_an_unlisted_origin_is_rejected_with_403() -> TestRes
 
     // Then it is forbidden.
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -989,7 +1027,8 @@ async fn f11_actor_with_a_non_http_scheme_is_rejected_with_403() -> TestResult {
 
     // Then it is forbidden.
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -1006,7 +1045,8 @@ async fn f11_actor_url_with_credentials_is_rejected_with_403() -> TestResult {
     // Then it is forbidden without contacting the peer.
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(peer.actor_fetches(), 0);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -1024,7 +1064,8 @@ async fn f11_actor_inbox_with_credentials_is_rejected_with_403() -> TestResult {
 
     // Then it is forbidden.
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ----------------------------------------------------------------------- F12 ----
@@ -1050,7 +1091,8 @@ async fn f12_actor_fetch_error_status_is_answered_502() -> TestResult {
 
     // Then the remote failure is a bad gateway.
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -1068,7 +1110,8 @@ async fn f12_actor_document_over_256_kib_is_answered_502() -> TestResult {
 
     // Then it is a bad gateway.
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 #[tokio::test]
@@ -1086,7 +1129,7 @@ async fn f12_actor_document_of_exactly_256_kib_is_still_accepted() -> TestResult
 
     // Then the limit is inclusive.
     assert_eq!(status, StatusCode::ACCEPTED);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1100,7 +1143,8 @@ async fn f12_unreadable_public_key_is_answered_502() -> TestResult {
 
     // Then it is a bad gateway.
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ R3 ----
@@ -1135,7 +1179,8 @@ async fn r03_accept_rejected_by_the_remote_inbox_is_recorded_and_resent_for_the_
     let accepts = peer.accepts()?;
     assert_eq!(accepts.len(), 2);
     assert_eq!(accepts[1]["object"], follow);
-    app.wait_for_recorded(PRODUCER, 4).await
+    app.wait_for_recorded(PRODUCER, 4).await?;
+    app.close().await
 }
 
 // ------------------------------------------------------------- remote client ----
@@ -1162,7 +1207,8 @@ async fn actor_redirect_is_not_followed() -> TestResult {
     // Then the redirect is not followed and the empty answer is not an actor.
     assert_eq!(peer.redirect_fetches(), 0);
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ---------------------------------------------------------------- settings ----
@@ -1180,7 +1226,7 @@ async fn remote_origins_are_comma_separated_and_empty_entries_are_ignored() -> T
 
     // Then the peer's origin is allowed.
     assert_eq!(status, StatusCode::ACCEPTED);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------- order ----
@@ -1200,7 +1246,7 @@ async fn order_oversized_body_wins_over_missing_signature() -> TestResult {
         post_inbox(&app, request).await?,
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1211,7 +1257,7 @@ async fn order_missing_signature_wins_over_unparseable_body() -> TestResult {
     request.headers.remove("signature");
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1226,7 +1272,7 @@ async fn order_follow_id_check_wins_over_object_check() -> TestResult {
         post_inbox(&app, signed(&peer, &follow).await?).await?,
         StatusCode::BAD_REQUEST
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1241,7 +1287,7 @@ async fn order_object_check_wins_over_actor_url_check() -> TestResult {
         post_inbox(&app, signed(&peer, &follow).await?).await?,
         StatusCode::UNAUTHORIZED
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1259,7 +1305,7 @@ async fn order_host_check_wins_over_actor_url_check() -> TestResult {
         post_inbox(&app, sign(serde_json::to_vec(&follow)?, &signing).await?).await?,
         StatusCode::UNAUTHORIZED
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1274,7 +1320,7 @@ async fn order_host_check_wins_over_actor_origin_check() -> TestResult {
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
     assert_eq!(peer.actor_fetches(), 0);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1292,7 +1338,7 @@ async fn order_actor_identity_check_wins_over_inbox_origin_check() -> TestResult
         post_inbox(&app, signed(&peer, &follow(&peer, 1)).await?).await?,
         StatusCode::UNAUTHORIZED
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1309,7 +1355,7 @@ async fn order_inbox_origin_check_wins_over_key_id_check() -> TestResult {
     let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::FORBIDDEN);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1333,7 +1379,7 @@ async fn order_actor_fetch_failure_wins_over_key_id_check() -> TestResult {
     let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::BAD_GATEWAY);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1347,7 +1393,7 @@ async fn order_algorithm_check_wins_over_public_key_parsing() -> TestResult {
     let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1358,7 +1404,7 @@ async fn order_date_check_wins_over_public_key_parsing() -> TestResult {
     let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1369,7 +1415,7 @@ async fn order_public_key_parsing_wins_over_digest_check() -> TestResult {
     request.body = Bytes::from(serde_json::to_vec(&follow(&peer, 2))?);
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::BAD_GATEWAY);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ R1 ----
@@ -1394,13 +1440,13 @@ async fn r01_signed_follow_records_the_federation_and_then_the_delivered_accept(
     app.wait_for_recorded(PRODUCER, 2).await?;
     assert_eq!(peer.deliveries()?.len(), 1);
     assert_eq!(app.recorded(NOTE).await?, 0);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
 async fn r01_follow_is_answered_without_waiting_for_the_accept_delivery() -> TestResult {
-    // Given a remote whose inbox takes every Accept and never answers.
-    let peer = unresponsive_peer().await?;
+    // Given a remote whose inbox takes every Accept and does not answer it.
+    let (peer, gate) = unresponsive_peer().await?;
     let app = app_for(&peer).await?;
 
     // When it posts a correctly signed Follow.
@@ -1416,7 +1462,9 @@ async fn r01_follow_is_answered_without_waiting_for_the_accept_delivery() -> Tes
         response.map_err(|_| "the Follow response waited for the Accept delivery")??,
         StatusCode::ACCEPTED
     );
-    peer.wait_for_deliveries(1).await
+    peer.wait_for_deliveries(1).await?;
+    gate.open();
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ R2 ----
@@ -1431,97 +1479,122 @@ async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() 
     other_object["object"] = json!("https://local.example/someone-else");
     let mut missing_signature = signed(&peer, &follow(&peer, 1)).await?;
     missing_signature.headers.remove("signature");
-    let skewed = SystemTime::now() + Duration::from_secs(310);
+    // A request dated relative to now is signed only once its application is
+    // up: the cases before it each build and remove an application, and the
+    // time that takes must not carry its Date back into the window.
+    enum Prepared {
+        Signed(InboxRequest),
+        DatedAheadOfSending(Duration),
+    }
     let cases = [
         (
             "F2 body over the limit",
-            sign(
-                padded_json(&follow(&peer, 1), BODY_LIMIT + 1)?,
-                &Signing::for_peer(&peer),
-            )
-            .await?,
+            Prepared::Signed(
+                sign(
+                    padded_json(&follow(&peer, 1), BODY_LIMIT + 1)?,
+                    &Signing::for_peer(&peer),
+                )
+                .await?,
+            ),
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
             "F3 not a Follow",
-            signed(&peer, &not_a_follow).await?,
+            Prepared::Signed(signed(&peer, &not_a_follow).await?),
             StatusCode::BAD_REQUEST,
         ),
         (
             "F4 no signature",
-            missing_signature,
+            Prepared::Signed(missing_signature),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F4 altered signature",
-            with_altered_signature(signed(&peer, &follow(&peer, 1)).await?)?,
+            Prepared::Signed(with_altered_signature(
+                signed(&peer, &follow(&peer, 1)).await?,
+            )?),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F5 Date not covered",
-            sign(
-                body.clone(),
-                &Signing {
-                    covered: REQUIRED_COMPONENTS
-                        .into_iter()
-                        .filter(|component| *component != "date")
-                        .collect(),
-                    ..Signing::for_peer(&peer)
-                },
-            )
-            .await?,
+            Prepared::Signed(
+                sign(
+                    body.clone(),
+                    &Signing {
+                        covered: REQUIRED_COMPONENTS
+                            .into_iter()
+                            .filter(|component| *component != "date")
+                            .collect(),
+                        ..Signing::for_peer(&peer)
+                    },
+                )
+                .await?,
+            ),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F6 Date outside the window",
-            sign(body.clone(), &Signing::for_peer(&peer).dated(skewed)).await?,
+            Prepared::DatedAheadOfSending(Duration::from_secs(310)),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F7 other algorithm",
-            sign(
-                body.clone(),
-                &Signing {
-                    algorithm: "hs2019",
-                    ..Signing::for_peer(&peer)
-                },
-            )
-            .await?,
+            Prepared::Signed(
+                sign(
+                    body.clone(),
+                    &Signing {
+                        algorithm: "hs2019",
+                        ..Signing::for_peer(&peer)
+                    },
+                )
+                .await?,
+            ),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F8 other keyId",
-            sign(
-                body.clone(),
-                &Signing {
-                    key_id: format!("{}#other-key", peer.actor_id()),
-                    ..Signing::for_peer(&peer)
-                },
-            )
-            .await?,
+            Prepared::Signed(
+                sign(
+                    body.clone(),
+                    &Signing {
+                        key_id: format!("{}#other-key", peer.actor_id()),
+                        ..Signing::for_peer(&peer)
+                    },
+                )
+                .await?,
+            ),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F10 other object",
-            signed(&peer, &other_object).await?,
+            Prepared::Signed(signed(&peer, &other_object).await?),
             StatusCode::UNAUTHORIZED,
         ),
         (
             "F10 other Host",
-            sign(
-                body.clone(),
-                &Signing {
-                    host: "other.example".to_owned(),
-                    ..Signing::for_peer(&peer)
-                },
-            )
-            .await?,
+            Prepared::Signed(
+                sign(
+                    body.clone(),
+                    &Signing {
+                        host: "other.example".to_owned(),
+                        ..Signing::for_peer(&peer)
+                    },
+                )
+                .await?,
+            ),
             StatusCode::UNAUTHORIZED,
         ),
     ];
-    for (label, request, expected) in cases {
+    for (label, prepared, expected) in cases {
         // Given a fresh application that allows the peer.
         let app = app_for(&peer).await?;
+        let request = match prepared {
+            Prepared::Signed(request) => request,
+            Prepared::DatedAheadOfSending(skew) => {
+                let signing = Signing::for_peer(&peer).dated(SystemTime::now() + skew);
+                sign(body.clone(), &signing).await?
+            }
+        };
 
         // When a Follow that fails one check is posted.
         let status = post_inbox(&app, request).await?;
@@ -1532,6 +1605,7 @@ async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() 
             app.recorded_nothing().await?,
             "{label}: something was recorded"
         );
+        app.close().await?;
     }
     assert_nothing_delivered(&peer)?;
 
@@ -1547,13 +1621,15 @@ async fn r02_follow_refused_by_any_check_records_nothing_and_delivers_nothing() 
     assert_eq!(status, StatusCode::UNAUTHORIZED, "F9");
     assert!(app.recorded_nothing().await?, "F9: something was recorded");
     assert_nothing_delivered(&impostor)?;
+    app.close().await?;
 
     // F11: the actor's origin is not allowed.
     let app = local_app(&[(ACTOR_ENV, LOCAL_ACTOR), (ORIGINS_ENV, ELSEWHERE)]).await?;
     let status = post_inbox(&app, signed(&peer, &follow(&peer, 1)).await?).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "F11");
     assert!(app.recorded_nothing().await?, "F11: something was recorded");
-    assert_nothing_delivered(&peer)
+    assert_nothing_delivered(&peer)?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ R4 ----
@@ -1590,7 +1666,7 @@ async fn r04_follow_repeated_after_its_accept_was_delivered_records_and_delivers
     other.wait_for_deliveries(1).await?;
     app.wait_for_recorded(PRODUCER, 4).await?;
     assert_eq!(peer.deliveries()?.len(), 1);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ R5 ----
@@ -1619,15 +1695,16 @@ async fn r05_follow_with_a_new_id_after_delivery_is_recorded_and_accepted_again(
     );
     peer.wait_for_deliveries(2).await?;
     assert_eq!(peer.accepts()?[1]["object"], second);
-    app.wait_for_recorded(PRODUCER, 4).await
+    app.wait_for_recorded(PRODUCER, 4).await?;
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ R9 ----
 
 #[tokio::test]
 async fn r09_unresponsive_remote_does_not_hold_back_the_accept_for_another_service() -> TestResult {
-    // Given an Accept on its way to a remote inbox that never answers.
-    let silent = unresponsive_peer().await?;
+    // Given an Accept on its way to a remote inbox that does not answer.
+    let (silent, gate) = unresponsive_peer().await?;
     let other = valid_peer().await?;
     let app = app_for_all(&[&silent, &other]).await?;
     assert_eq!(
@@ -1644,7 +1721,8 @@ async fn r09_unresponsive_remote_does_not_hold_back_the_accept_for_another_servi
     assert_eq!(status, StatusCode::ACCEPTED);
     other.wait_for_deliveries(1).await?;
     assert_eq!(other.accepts()?[0]["object"], other_follow);
-    Ok(())
+    gate.open();
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N1 ----
@@ -1661,7 +1739,7 @@ async fn n01_public_note_from_an_accepted_producer_is_recorded() -> TestResult {
     // Then one "note received" event is recorded.
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(app.recorded(NOTE).await?, 1);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N2 ----
@@ -1690,7 +1768,7 @@ async fn n02_the_same_note_arriving_again_adds_no_event() -> TestResult {
         assert_eq!(status, StatusCode::ACCEPTED, "{label}");
         assert_eq!(app.recorded(NOTE).await?, 1, "{label}");
     }
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N3 ----
@@ -1733,7 +1811,7 @@ async fn n03_create_without_urls_or_an_embedded_note_is_rejected_with_400() -> T
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
         assert_eq!(app.recorded(NOTE).await?, 0, "{label}");
     }
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N4 ----
@@ -1804,7 +1882,7 @@ async fn n04_create_failing_the_signature_checks_is_answered_like_a_follow() -> 
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
         assert_eq!(app.recorded(NOTE).await?, 0, "{label}");
     }
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1819,7 +1897,7 @@ async fn n04_create_from_an_actor_with_an_unreadable_key_is_answered_502() -> Te
     // Then it is a bad gateway, as a Follow would be.
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(app.recorded_nothing().await?);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N5 ----
@@ -1841,7 +1919,7 @@ async fn n05_create_for_another_host_is_rejected_with_401() -> TestResult {
     // Then it is unauthorized and nothing is recorded.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(app.recorded(NOTE).await?, 0);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N6 ----
@@ -1859,7 +1937,7 @@ async fn n06_create_from_an_unlisted_origin_is_rejected_with_403() -> TestResult
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(peer.actor_fetches(), 0);
     assert!(app.recorded_nothing().await?);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1884,7 +1962,7 @@ async fn n06_create_whose_actor_cannot_be_fetched_is_answered_502() -> TestResul
     // Then it is a bad gateway, as a Follow would be.
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(app.recorded_nothing().await?);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N7 ----
@@ -1904,7 +1982,7 @@ async fn n07_note_attributed_to_someone_other_than_the_create_actor_is_rejected_
     // Then it is unauthorized and nothing is recorded.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(app.recorded(NOTE).await?, 0);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1921,7 +1999,7 @@ async fn n07_note_id_on_another_origin_than_the_actor_is_rejected_with_401() -> 
     // Then it is unauthorized and nothing is recorded.
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(app.recorded(NOTE).await?, 0);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N8 ----
@@ -1939,7 +2017,7 @@ async fn n08_create_from_a_service_whose_federation_was_not_accepted_is_rejected
     // Then it is forbidden and nothing is recorded.
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert!(app.recorded_nothing().await?);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1958,7 +2036,7 @@ async fn n08_create_by_another_actor_of_an_accepted_service_is_recorded() -> Tes
     // Then the service is recognised by its authority and the Note is recorded.
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(app.recorded(NOTE).await?, 1);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -1978,7 +2056,7 @@ async fn n08_federation_of_one_service_does_not_admit_another() -> TestResult {
     // Then it is forbidden and nothing is recorded.
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(app.recorded(NOTE).await?, 0);
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------------------ N9 ----
@@ -1997,7 +2075,7 @@ async fn n09_note_not_addressed_to_the_public_is_accepted_without_being_recorded
     // Then it is accepted but not recorded.
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(app.recorded(NOTE).await?, 0);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -2024,7 +2102,7 @@ async fn n09_every_spelling_and_position_of_the_public_audience_is_recorded() ->
         assert_eq!(status, StatusCode::ACCEPTED, "{label}");
         assert_eq!(app.recorded(NOTE).await?, usize::try_from(n)?, "{label}");
     }
-    Ok(())
+    app.close().await
 }
 
 // ------------------------------------------------------------- Create order ----
@@ -2044,7 +2122,7 @@ async fn order_create_shape_check_wins_over_host_check() -> TestResult {
         post_inbox(&app, sign(serde_json::to_vec(&activity)?, &signing).await?).await?,
         StatusCode::BAD_REQUEST
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -2054,7 +2132,7 @@ async fn order_create_signature_check_wins_over_federation_check() -> TestResult
     let request = with_altered_signature(signed_create(&peer, 1).await?)?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -2067,7 +2145,7 @@ async fn order_create_attribution_check_wins_over_federation_check() -> TestResu
         post_inbox(&app, signed(&peer, &create(&peer, 1, &foreign)).await?).await?,
         StatusCode::UNAUTHORIZED
     );
-    Ok(())
+    app.close().await
 }
 
 #[tokio::test]
@@ -2081,5 +2159,5 @@ async fn order_create_federation_check_wins_over_audience_check() -> TestResult 
         post_inbox(&app, signed(&peer, &create(&peer, 1, &private)).await?).await?,
         StatusCode::FORBIDDEN
     );
-    Ok(())
+    app.close().await
 }

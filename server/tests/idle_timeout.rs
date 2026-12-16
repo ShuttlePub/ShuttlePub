@@ -26,7 +26,7 @@ use kernel::{
     note::{Note, ReceiveNote},
     producer::{IsAccepted, Producer},
 };
-use nitinol::eventsource::{AskError, ExecError};
+use nitinol::eventsource::{AskError, ExecError, Shutdown};
 use server::{
     app::{AppModule, Handler},
     database::PoolTransactions,
@@ -94,6 +94,15 @@ async fn start(database: &TestDatabase, peers: &[&Peer]) -> Result<Running, Box<
         app,
         delivery,
     })
+}
+
+impl Running {
+    /// Stops the run in the order `server::serve` does: the Accept delivery,
+    /// then the system.
+    async fn stop(self) {
+        self.delivery.stop().await;
+        self.app.event_source_system().shutdown().await;
+    }
 }
 
 async fn post_inbox(app: &Router, request: InboxRequest) -> Result<StatusCode, Box<dyn Error>> {
@@ -250,7 +259,8 @@ async fn i01_note_received_again_after_its_aggregate_stopped_adds_no_event() -> 
     assert_eq!(first_again, StatusCode::ACCEPTED, "the Note left stopped");
     assert_eq!(second_again, StatusCode::ACCEPTED, "the Note seen stopped");
     assert_eq!(database.recorded(NOTE).await?, 2);
-    Ok(())
+    running.stop().await;
+    database.remove().await
 }
 
 // ------------------------------------------------------------------------ I2 ----
@@ -286,7 +296,8 @@ async fn i02_create_from_a_service_whose_producer_stopped_is_accepted() -> TestR
         "the producer seen stopped"
     );
     assert_eq!(database.recorded(NOTE).await?, 2);
-    Ok(())
+    running.stop().await;
+    database.remove().await
 }
 
 // ------------------------------------------------------------------- I3, I4 ----
@@ -337,7 +348,11 @@ async fn i03_follow_after_the_accept_delivery_stopped_gets_its_accept() -> TestR
     assert_eq!(accepts.len(), 1);
     assert_eq!(accepts[0]["object"], follow(&revived.second, 1));
     assert_eq!(revived.first.deliveries()?.len(), 1);
-    Ok(())
+    let Revived {
+        database, running, ..
+    } = revived;
+    running.stop().await;
+    database.remove().await
 }
 
 #[tokio::test]
@@ -368,7 +383,9 @@ async fn i04_restart_after_the_revived_delivery_sends_no_accept_again() -> TestR
     // Then the services answered before the restart still hold one Accept each.
     assert_eq!(first.deliveries()?.len(), 1);
     assert_eq!(second.deliveries()?.len(), 1);
-    Ok(())
+    running.app.event_source_system().shutdown().await;
+    restarted.stop().await;
+    database.remove().await
 }
 
 // ------------------------------------------------------------------------ I5 ----
@@ -389,5 +406,6 @@ async fn i05_stopping_the_accept_delivery_while_it_is_stopped_succeeds() -> Test
         stopped.is_ok(),
         "stopping did not return within {REACTION_DEADLINE:?}"
     );
-    Ok(())
+    running.app.event_source_system().shutdown().await;
+    database.remove().await
 }
