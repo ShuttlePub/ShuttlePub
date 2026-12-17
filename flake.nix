@@ -5,6 +5,12 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     intent-system-flake.url = "github:turtton/intent-system-flake";
+    # nitinol の出来事と snapshot の形を `.nitinol/lock/` に固定する検査ツール。
+    # 必要な nightly は niti の flake が自分で持つ。
+    niti = {
+      url = "github:HalsekiRaika/nitinol?dir=tools/niti";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     takt = {
       url = "github:nrslib/takt";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -19,7 +25,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, takt, codex-cli-nix, claude-code-nix, intent-system-flake }:
+  outputs = { self, nixpkgs, flake-utils, takt, codex-cli-nix, claude-code-nix, intent-system-flake, niti }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs {
@@ -42,6 +48,7 @@
             codex-cli-nix.packages.${system}.default
             claude-code-nix.packages.${system}.default
             intent-cli
+            niti.packages.${system}.default
 
             pkgs.opencode
             pkgs.nodejs_22
