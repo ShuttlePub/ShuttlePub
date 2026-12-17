@@ -17,3 +17,7 @@ pub mod note;
 pub mod producer;
 
 pub use error::KernelError;
+/// The time library of every crate: points in time are `jiff::Timestamp`s and
+/// lengths of time jiff's duration types. The other crates use it from here
+/// rather than depending on it themselves.
+pub use jiff;

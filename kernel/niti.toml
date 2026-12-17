@@ -1,13 +1,25 @@
-# `NoteEvent` and `ProducerEvent` derive serde, so the shape niti records,
-# serde attributes included, decides their JSON. Two things outside that shape
-# decide the stored bytes too, and their bodies are hashed so that
-# `niti lock check` fails when they change and whoever changes them decides
-# whether the revision has to be raised:
+# `NoteEvent` and `ProducerEvent` derive serde: the `info` of both in the lock
+# says `derived` for serializing and deserializing, and the shape niti records,
+# serde attributes included, decides their JSON. Other things decide the stored
+# bytes too, and their bodies are hashed so that `niti lock check` fails when
+# they change and whoever changes them decides whether the revision has to be
+# raised:
 #
 # - `JsonCodec`, which every event is written and read with;
-# - the hand-written serde of `ActorId` and `ActivityId` (`manual` in the
-#   lock's `info`): it writes the identifier as the string it was given, and
-#   its check on reading decides which stored identifiers read back.
+# - the hand-written serde of `ActorId` and `ActivityId`. The `info` describes
+#   only the event types themselves, so it does not show it, and the shape
+#   records these identifiers by their fields, while they are written as the
+#   string they were given;
+# - `ActorId::parse` and `ActivityId::parse`, whose check, called on reading,
+#   decides which stored identifiers read back. A hash covers the body of its
+#   function only, not what that function calls.
+#
+# `received_at` of `NoteEvent` is a `jiff::Timestamp`, which jiff's serde
+# writes as an RFC 3339 string. The shape records it by its type only, and
+# `crates.json` stands in for the encoding with the version of jiff. nitinol
+# depends on another major version of jiff, so niti cannot tell which package
+# defines the type: it locks the version as `unknown`, and `niti lock check`
+# warns that jiff's encoding has to be confirmed by hand every time it runs.
 [lock]
 functions = [
   "kernel::codec::<impl nitinol::contract::Codec for JsonCodec>::encode",
@@ -16,4 +28,6 @@ functions = [
   "kernel::id::<impl serde::Deserialize for ActorId>::deserialize",
   "kernel::id::<impl serde::Serialize for ActivityId>::serialize",
   "kernel::id::<impl serde::Deserialize for ActivityId>::deserialize",
+  "kernel::id::ActorId::parse",
+  "kernel::id::ActivityId::parse",
 ]

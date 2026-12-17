@@ -1,5 +1,4 @@
-use std::time::SystemTime;
-
+use jiff::Timestamp;
 use nitinol::contract::Event;
 use serde::{Deserialize, Serialize};
 
@@ -17,13 +16,14 @@ use crate::{
 pub enum NoteEvent {
     /// The Note `note`, written by `author` on the producer `producer`, arrived
     /// in the activity `activity` at `received_at`; `raw` is that activity's
-    /// JSON as it arrived.
+    /// JSON as it arrived. `received_at` is stored as the RFC 3339 string
+    /// jiff's serde writes, such as `"2026-09-21T15:06:41Z"`.
     Received {
         activity: ActivityId,
         note: ActivityId,
         author: ActorId,
         producer: String,
-        received_at: SystemTime,
+        received_at: Timestamp,
         raw: String,
     },
 }

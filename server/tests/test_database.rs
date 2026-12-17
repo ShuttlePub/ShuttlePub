@@ -7,13 +7,11 @@
 
 mod support;
 
-use std::{
-    error::Error,
-    time::{Duration, SystemTime},
-};
+use std::error::Error;
 
 use kernel::{
     id::{ActivityId, ActorId},
+    jiff::{SignedDuration, Timestamp},
     note::{Note, NoteEvent, ReceiveNote},
 };
 use nitinol::{
@@ -28,7 +26,7 @@ use support::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const MINUTE: Duration = Duration::from_secs(60);
+const MINUTE: SignedDuration = SignedDuration::from_mins(1);
 
 /// Event family of the note aggregate, as the event type a journal row
 /// carries starts with it.
@@ -53,7 +51,7 @@ async fn schema_exists(admin: &PgPool, name: &str) -> Result<bool, Box<dyn Error
 }
 
 /// A schema named as `support::postgres` names one made at `created_at`.
-async fn create_made_at(admin: &PgPool, created_at: SystemTime) -> Result<String, Box<dyn Error>> {
+async fn create_made_at(admin: &PgPool, created_at: Timestamp) -> Result<String, Box<dyn Error>> {
     let name = schema_name(created_at);
     // A schema name cannot be a bind parameter; this one is made of a fixed
     // prefix, digits and hex, so nothing in it was shaped by input.
@@ -84,7 +82,7 @@ async fn record_note(database: &TestDatabase, note: &str) -> TestResult {
         author: ActorId::parse("https://remote.example/actor")
             .map_err(|report| format!("{report:?}"))?,
         producer: "remote.example".to_owned(),
-        received_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000),
+        received_at: Timestamp::constant(1_790_000_000, 0),
         raw: "{}".to_owned(),
     };
     let outcome = system
@@ -222,7 +220,7 @@ async fn removing_stale_schemas_keeps_those_made_within_the_hour() -> TestResult
     // 59 minutes ago and one made 61 minutes ago.
     let current = TestDatabase::create().await?;
     let admin = admin(&current).await?;
-    let now = SystemTime::now();
+    let now = Timestamp::now();
     let young = create_made_at(&admin, now - 59 * MINUTE).await?;
     let stale = create_made_at(&admin, now - 61 * MINUTE).await?;
 

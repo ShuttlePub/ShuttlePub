@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
 use error_stack::{Report, ResultExt};
 use http::{Request, header};
@@ -8,8 +6,10 @@ use http_msgsign_draft::{
     digest::{Digest, body::Body},
     sign::{RequestSign, SignatureParams, SignerKey},
 };
-use kernel::KernelError;
-use port::clock::Clock;
+use kernel::{
+    KernelError,
+    jiff::{Timestamp, fmt::rfc2822::DateTimePrinter},
+};
 
 use crate::{
     keys::DevelopmentKey,
@@ -21,16 +21,15 @@ use crate::{
 pub(crate) struct RequestSigner {
     key: DevelopmentKey,
     key_id: String,
-    clock: Arc<dyn Clock>,
 }
 
 impl RequestSigner {
-    pub(crate) fn new(key: DevelopmentKey, key_id: String, clock: Arc<dyn Clock>) -> Self {
-        Self { key, key_id, clock }
+    pub(crate) fn new(key: DevelopmentKey, key_id: String) -> Self {
+        Self { key, key_id }
     }
 
-    /// Builds a signed `POST` of an activity to `destination`, dated with what
-    /// the clock reads.
+    /// Builds a signed `POST` of an activity to `destination`, dated with the
+    /// time it is signed.
     pub(crate) async fn sign_post(
         &self,
         destination: &str,
@@ -45,9 +44,14 @@ impl RequestSigner {
                 Report::new(KernelError::UntrustedIdentity).attach("destination without authority")
             })?
             .to_string();
+        // A date outside years 0 to 9999 has no HTTP form; only a broken
+        // system time produces one.
+        let date = DateTimePrinter::new()
+            .timestamp_to_rfc9110_string(&Timestamp::now())
+            .change_context(KernelError::Internal)?;
         let request = Request::post(uri)
             .header(header::HOST, host)
-            .header(header::DATE, httpdate::fmt_http_date(self.clock.now()))
+            .header(header::DATE, date)
             .header(header::CONTENT_TYPE, ACTIVITY_JSON)
             .body(Full::new(Bytes::from(body)))
             .change_context(KernelError::Malformed)?;

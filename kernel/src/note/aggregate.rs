@@ -1,5 +1,6 @@
-use std::{convert::Infallible, time::SystemTime};
+use std::convert::Infallible;
 
+use jiff::Timestamp;
 use nitinol::{
     contract::{Aggregate, Decider, Decision, Never},
     persistence::AggregateId,
@@ -27,15 +28,15 @@ impl Note {
 
 /// Receives the Note `note`, written by `author` on the producer `producer`
 /// (its authority), carried by the activity `activity`. `raw` is that
-/// activity's JSON as it arrived; `received_at` is the caller's clock, as the
-/// aggregate reads none.
+/// activity's JSON as it arrived; `received_at` is the time the caller read
+/// when the activity arrived, as the aggregate reads none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiveNote {
     pub activity: ActivityId,
     pub note: ActivityId,
     pub author: ActorId,
     pub producer: String,
-    pub received_at: SystemTime,
+    pub received_at: Timestamp,
     pub raw: String,
 }
 

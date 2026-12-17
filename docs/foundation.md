@@ -15,7 +15,9 @@ SHUTTLEPUB_DATABASE_URL=postgres://shuttlepub:shuttlepub@127.0.0.1:5432/shuttlep
 volume; `docker compose down -v` removes the data too.
 
 A database that already holds events written before nitinol 0.11 cannot be
-migrated (see Persistence), and there is nothing in it to keep, so recreate it:
+migrated, and one that holds Notes received before `received_at` was stored as
+an RFC 3339 string cannot read them back (see Persistence). There is nothing in
+either to keep, so recreate it:
 
 ```sh
 docker compose down -v
@@ -47,9 +49,9 @@ Five crates, depending only downwards:
 | Crate | Holds | Workspace dependencies | nitinol features |
 | --- | --- | --- | --- |
 | `kernel` | The aggregates (`Producer`, `Note`), their commands and events, the JSON codec the events are stored with, the values they are made of, the ports that are not external services (the local actor, HTTP signature verification) and `KernelError` | none | `contract` |
-| `port` | The ports whose implementations are mostly external services: delivering to a remote inbox, fetching a remote actor, reading the current time | `kernel` | none |
+| `port` | The ports whose implementations are external services: delivering to a remote inbox, fetching a remote actor | `kernel` | none |
 | `application` | Services, the reaction that delivers Accepts, the settings port (`AppConfig`) and `ApplicationError` | `kernel`, `port` | `eventsource` |
-| `driver` | Adapters implementing the ports (remote HTTP client, HTTP signatures, the in-memory signing key, the local actor, the system clock), loading the settings, `DriverError` | `kernel`, `port` | none |
+| `driver` | Adapters implementing the ports (remote HTTP client, HTTP signatures, the in-memory signing key, the local actor), loading the settings, `DriverError` | `kernel`, `port` | none |
 | `server` | The composition root (`Handler`, `AppModule`), axum routes and middleware, the HTTP status mapping, the PostgreSQL wiring, starting the reaction, the `/api/v1` contract and `main` | `application`, `driver`, `kernel`, `port` | `eventsource`, `postgres` |
 
 `kernel` and `port` do not depend on tokio, `nitinol-runtime`, axum, reqwest
@@ -59,6 +61,12 @@ types are written as JSON only to be stored: the events derive serde, and
 `ActorId` and `ActivityId` implement it by hand, as the string they were given,
 checked again when read back. `server` and `driver` convert at their boundary
 with their own serde types.
+
+Time is jiff's: `kernel` depends on jiff (1.x, with its `serde` feature) and
+re-exports it as `kernel::jiff`, which the other crates use rather than
+depending on jiff themselves. A point in time is a `jiff::Timestamp` and a
+length of time one of jiff's duration types; `std::time::Duration` is left
+only where tokio, nitinol or reqwest ask for one.
 
 ### Modules
 
@@ -75,15 +83,14 @@ own.
 | Checking what arrives | `intake` | `RemoteActor`, `HttpSignatureVerifier` | `RemoteActorResolver` | `IntakeService`, `InboundFollow`, `IdentifiedFollow`, `InboundCreate`, `IdentifiedCreate` | `SignatureVerifier`, `RemoteClient` as `RemoteActorResolver` | `POST /inbox` |
 | A Note that arrived | `note` | `Note`, `ReceiveNote`, `NoteEvent` | | `NoteService` | | |
 | Delivering | `delivery` | | `ActivityDelivery` | `AcceptDelivery`, `OutcomeNotRecorded` | `RemoteClient` as `ActivityDelivery`, request signing | starting and stopping `AcceptDelivery` |
-| (shared) | | `id` (`ActorId`, `ActivityId`), `codec` (`JsonCodec`), `error` | `clock` (`Clock`) | `eventsource` (`DependOnEventSourceSystem`), `config`, `error` | `remote` (`RemoteClient`), `keys` (`DevelopmentKey`), `clock` (`SystemClock`), `config`, `error` | `app`, `database`, `error`, `api_v1`, `openapi` |
+| (shared) | | `id` (`ActorId`, `ActivityId`), `codec` (`JsonCodec`), `error` | | `eventsource` (`DependOnEventSourceSystem`), `config`, `error` | `remote` (`RemoteClient`), `keys` (`DevelopmentKey`), `config`, `error` | `app`, `database`, `error`, `api_v1`, `openapi` |
 
 ### Dependency injection (cake pattern)
 
 - Every port is a trait paired with a `DependOn*` trait that hands out an
   implementation through an accessor, e.g. `RemoteActorResolver` /
   `DependOnRemoteActorResolver::remote_actor_resolver()`. External services
-  (`RemoteActorResolver`, `ActivityDelivery`) and the current time (`Clock`)
-  are in `port`; the local actor
+  (`RemoteActorResolver`, `ActivityDelivery`) are in `port`; the local actor
   (`LocalActorProvider`) and HTTP signature verification
   (`HttpSignatureVerifier`) are in `kernel`.
 - A service is a trait whose supertraits are the `DependOn*` traits it needs
@@ -106,12 +113,12 @@ own.
   store type parameter, and no feature switches the store. `application` stays
   generic over the store (`DependOnEventSourceSystem::Store`), so its tests run
   it over `InMemoryStore`.
-- The current time is read only through `port::clock::Clock`: the `Date`
-  check of an incoming request, the `Date` of a delivery and the time a Note
-  is received all read the one clock the `Handler` holds. `Handler::new`
-  assembles it on `driver::clock::SystemClock`, the only code that reads the
-  system's time; `Handler::with_clock` takes another, which the in-process
-  tests use to fix the time.
+- The current time is not a dependency: there is no port for it. It is read
+  with `Timestamp::now()` where it is used and passed down as an argument.
+  `driver::intake::SignatureVerifier` reads it when it verifies a request and
+  hands it to the check of the request's `Date`, which takes it as an
+  argument; request signing reads it to date a delivery; `POST /inbox` reads
+  it when a Create arrives and passes it to `IntakeService::accept_create`.
 - `Handler` owns the driver adapters and the system and implements every
   `DependOn*` trait; for services it answers `type FooService = Self`. The axum
   state is `AppModule(Arc<Handler>)` (`Clone`, `Deref<Target = Handler>`), and
@@ -163,7 +170,9 @@ check decides the answer:
    document `id` not the requested actor or key `owner` not the actor 401;
    inbox not a URL 400 or not allowed 403); `keyId` not the actor's key id 401.
 5. Signature verification: algorithm not `rsa-sha256` 401; `Date` missing,
-   unreadable or more than 300 seconds away from the clock's time 401; unreadable public key 502;
+   not an HTTP date (an IMF-fixdate such as `Mon, 21 Sep 2026 15:06:41 GMT`,
+   or the obsolete RFC 850 and asctime forms, which are read as well) or more
+   than 300 seconds away from the time the request is verified 401; unreadable public key 502;
    SHA-256 digest mismatch 401; signature mismatch 401.
 
 The middleware is attached to the `POST` handler only, so other methods on
@@ -205,7 +214,8 @@ The Accept is delivered by `application::delivery::AcceptDelivery`, a nitinol
 `Projector` of `ProducerEvent` that follows the whole journal in order
 (`catchup_from_global`). For each `FederationAccepted` it delivers the Accept
 (`{actor}/accepts/{Follow id}`, the Follow as `object`), signed with
-`rsa-sha256` over the same five components under keyId `{actor}#main-key`, and
+`rsa-sha256` over the same five components under keyId `{actor}#main-key` and
+dated, as an IMF-fixdate, with the time it is signed, and
 records `AcceptDelivered` or, for a delivery error or error status,
 `AcceptFailed` with the reason. A failed delivery is not retried later; the
 remote gets another Accept by sending its Follow again. Remote HTTP times out
@@ -246,6 +256,13 @@ already holds rows. No migration of the rows written before it is provided,
 as there are none to keep: recreate the development database instead (see
 Run).
 
+`NoteEvent::Received` stores `received_at` as the RFC 3339 string jiff's serde
+writes for a `Timestamp`, such as `"received_at":"2026-09-21T15:06:41Z"`.
+Rows written when it was an object of `secs_since_epoch` and
+`nanos_since_epoch` do not read back: the event stayed at revision 1 and no
+migration of those rows is provided, as there are none to keep. Recreate the
+development database instead (see Run).
+
 At startup the server, in this order, reads the settings, generates
 the signing key, connects to `SHUTTLEPUB_DATABASE_URL`, applies nitinol-sqlx's
 migrations with `PostgresEventStore::migrate` (recorded in
@@ -284,10 +301,19 @@ schema lock tool: for each event its shape, its revision and its content type,
 and the versions of the crates outside the workspace its shape uses.
 The events derive serde, so their shape, serde attributes included, decides
 their JSON. `kernel/niti.toml` has the bodies of what else decides the stored
-bytes hashed into the lock: `JsonCodec`'s `encode` and `decode`, and the
-hand-written `Serialize` and `Deserialize` of `ActorId` and `ActivityId`. The
+bytes hashed into the lock: `JsonCodec`'s `encode` and `decode`, the
+hand-written `Serialize` and `Deserialize` of `ActorId` and `ActivityId`, and
+`ActorId::parse` and `ActivityId::parse`, which those `Deserialize`
+implementations call (a hash covers the body of its function only). The
 kernel tests that pin the stored JSON of every event catch a change of the
 bytes too.
+
+How `received_at` is written is decided by jiff, which the shape records only
+by its type, standing in for the encoding with jiff's version. nitinol depends
+on another major version of jiff, so niti cannot tell which one defines the
+type, locks the version as `unknown`, and `scripts/ci/schema-lock-check.sh`
+prints a warning that jiff's encoding has to be confirmed by hand; the warning
+does not make the check fail.
 
 niti and `cargo niti` are in the development shell of `flake.nix`; niti brings
 the nightly toolchain it compiles the workspace with. `.nitinol/lock/` is
@@ -375,15 +401,17 @@ in-process tests build stop their processes after 500 ms
 (`TEST_IDLE_TIMEOUT` in `server/tests/support/postgres.rs`) rather than
 `main`'s 5 minutes.
 
-Time is fixed rather than read from the system where a test depends on it.
-The in-process application in `server/tests` is assembled with a clock fixed
-at one time (`server/tests/support/clock.rs`), and its requests are dated
-relative to that time, so whether a `Date` is inside the 300-second window
-depends only on what the test wrote. The binary reads the system clock, and
-requests to it are dated with the system's time. `application/tests` run on
-tokio's paused clock (`start_paused`): an idle timeout passes, and a stopped
-projector is started again, as virtual time advances, without waiting in real
-time. The `server` tests do I/O with PostgreSQL and HTTP, during which a
+No test's result depends on how long it takes to run. The bounds of the
+300-second window are checked by the unit tests of
+`driver/src/intake/verifier.rs`, which pass the check of a `Date` a fixed time
+as the current one. The tests in `server/tests` read the system's time like
+the application does, and date their requests with the time they are sent,
+which is accepted, or an hour away from it, which is rejected. The tests of
+`application/tests` give the time a Note is received as a fixed `Timestamp`,
+and run on tokio's paused clock (`start_paused`): an idle timeout passes, and
+a stopped projector is started again, as virtual time advances, without
+waiting in real time. Virtual time moves tokio's timers, not
+`Timestamp::now()`, so no test depends on both. The `server` tests do I/O with PostgreSQL and HTTP, during which a
 paused clock would advance on its own and fire timeouts early, so they wait
 in real time, for a state rather than for a fixed delay:
 `server/tests/idle_timeout.rs` keeps only what needs PostgreSQL, that a

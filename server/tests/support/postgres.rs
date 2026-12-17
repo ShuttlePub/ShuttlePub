@@ -25,9 +25,10 @@ mod container;
 use std::{
     error::Error,
     sync::{Mutex, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+use kernel::jiff::{SignedDuration, Timestamp};
 use nitinol::{
     eventsource::system::EventSourceSystem,
     sqlx::{
@@ -57,7 +58,7 @@ const SCHEMA_PREFIX: &str = "shuttlepub_test_";
 const DROP_WAIT: Duration = Duration::from_secs(1);
 
 /// Age past which a test schema is one a run left behind.
-const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+const STALE_AFTER: SignedDuration = SignedDuration::from_hours(1);
 
 /// The database this process's tests make their schemas in, decided by the
 /// first test that needs one.
@@ -80,7 +81,7 @@ impl TestDatabase {
     /// A new, empty schema: nothing has been migrated into it.
     pub async fn create() -> Result<Self, Box<dyn Error>> {
         let database_url = DATABASE_URL.get_or_try_init(database_url).await?.clone();
-        let name = schema_name(SystemTime::now());
+        let name = schema_name(Timestamp::now());
         let admin = admin(&database_url).await?;
         // A schema name cannot be a bind parameter; this one is made of a
         // fixed prefix, digits and hex, so nothing in it was shaped by input.
@@ -264,18 +265,15 @@ impl Drop for TestDatabase {
     clippy::expect_used,
     reason = "a test machine's clock reads after 1970"
 )]
-pub fn schema_name(created_at: SystemTime) -> String {
-    let seconds = created_at
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock reads after 1970")
-        .as_secs();
+pub fn schema_name(created_at: Timestamp) -> String {
+    let seconds = u64::try_from(created_at.as_second()).expect("the clock reads after 1970");
     format!("{SCHEMA_PREFIX}{seconds}_{}", uuid::Uuid::new_v4().simple())
 }
 
 /// When the test schema `name` was made, if it is named as [`schema_name`]
 /// names one. A name of any other shape is not one this module made, so it is
 /// never taken for stale.
-fn created_at(name: &str) -> Option<SystemTime> {
+fn created_at(name: &str) -> Option<Timestamp> {
     let (seconds, id) = name.strip_prefix(SCHEMA_PREFIX)?.split_once('_')?;
     let well_formed = !seconds.is_empty()
         && seconds.bytes().all(|byte| byte.is_ascii_digit())
@@ -286,19 +284,17 @@ fn created_at(name: &str) -> Option<SystemTime> {
     if !well_formed {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(seconds.parse().ok()?))
+    Timestamp::from_second(seconds.parse().ok()?).ok()
 }
 
-fn is_stale(name: &str, now: SystemTime) -> bool {
-    created_at(name)
-        .and_then(|created| now.duration_since(created).ok())
-        .is_some_and(|age| age > STALE_AFTER)
+fn is_stale(name: &str, now: Timestamp) -> bool {
+    created_at(name).is_some_and(|created| now.duration_since(created) > STALE_AFTER)
 }
 
 /// Removes the test schemas in the database `database_url` names that were
 /// made more than an hour before `now`. A schema whose removal fails, as one
 /// another process removes at the same time may, is reported and passed over.
-pub async fn drop_stale_schemas(database_url: &str, now: SystemTime) -> Result<(), Box<dyn Error>> {
+pub async fn drop_stale_schemas(database_url: &str, now: Timestamp) -> Result<(), Box<dyn Error>> {
     let admin = admin(database_url).await?;
     let names: Vec<String> = sqlx::query_scalar("SELECT nspname::text FROM pg_namespace")
         .fetch_all(&admin)
@@ -350,7 +346,7 @@ async fn database_url() -> Result<String, Box<dyn Error>> {
             )
         })?,
     };
-    if let Err(error) = drop_stale_schemas(&url, SystemTime::now()).await {
+    if let Err(error) = drop_stale_schemas(&url, Timestamp::now()).await {
         eprintln!("removing the stale test schemas failed: {error}");
     }
     Ok(url)

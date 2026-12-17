@@ -9,8 +9,8 @@ use application::{
     producer::DependOnProducerService,
 };
 use driver::{
-    clock::SystemClock, community::LocalIdentity, config::Config, intake::SignatureVerifier,
-    keys::DevelopmentKey, remote::RemoteClient,
+    community::LocalIdentity, config::Config, intake::SignatureVerifier, keys::DevelopmentKey,
+    remote::RemoteClient,
 };
 use error_stack::{Report, ResultExt};
 use kernel::{
@@ -18,11 +18,7 @@ use kernel::{
     intake::DependOnHttpSignatureVerifier,
 };
 use nitinol::{eventsource::system::EventSourceSystem, sqlx::PostgresStore};
-use port::{
-    clock::{Clock, DependOnClock},
-    delivery::DependOnActivityDelivery,
-    intake::DependOnRemoteActorResolver,
-};
+use port::{delivery::DependOnActivityDelivery, intake::DependOnRemoteActorResolver};
 
 use crate::error::ServerError;
 
@@ -34,46 +30,25 @@ pub struct Handler {
     local: LocalIdentity,
     remote: RemoteClient,
     verifier: SignatureVerifier,
-    clock: Arc<dyn Clock>,
     system: EventSourceSystem<PostgresStore>,
 }
 
 impl Handler {
-    /// Assembles the application on the system clock.
     pub fn new(
         config: Config,
         key: DevelopmentKey,
         system: EventSourceSystem<PostgresStore>,
     ) -> Result<Self, Report<ServerError>> {
-        Self::with_clock(config, key, system, SystemClock)
-    }
-
-    /// Assembles the application on `clock`, which every part that needs the
-    /// current time reads: the `Date` check of incoming requests, the `Date`
-    /// of deliveries and the time a post is received.
-    pub fn with_clock(
-        config: Config,
-        key: DevelopmentKey,
-        system: EventSourceSystem<PostgresStore>,
-        clock: impl Clock,
-    ) -> Result<Self, Report<ServerError>> {
-        let clock: Arc<dyn Clock> = Arc::new(clock);
         let local = LocalIdentity::new(config.actor().clone(), &key)
             .change_context(ServerError::Assembly)?;
         let key_id = local.local_actor().public_key().id().to_owned();
-        let remote = RemoteClient::new(
-            config.remote_origins().clone(),
-            key,
-            key_id,
-            Arc::clone(&clock),
-        )
-        .change_context(ServerError::Assembly)?;
+        let remote = RemoteClient::new(config.remote_origins().clone(), key, key_id)
+            .change_context(ServerError::Assembly)?;
         Ok(Self {
             bind_address: config.bind().to_owned(),
             local,
             remote,
-            verifier: SignatureVerifier::new(Arc::clone(&clock)),
-            clock,
+            verifier: SignatureVerifier,
             system,
         })
     }
@@ -124,13 +99,6 @@ impl DependOnHttpSignatureVerifier for Handler {
     type HttpSignatureVerifier = SignatureVerifier;
     fn http_signature_verifier(&self) -> &Self::HttpSignatureVerifier {
         &self.verifier
-    }
-}
-
-impl DependOnClock for Handler {
-    type Clock = dyn Clock;
-    fn clock(&self) -> &Self::Clock {
-        &*self.clock
     }
 }
 

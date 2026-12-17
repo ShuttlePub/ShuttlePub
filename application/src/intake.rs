@@ -8,13 +8,12 @@
 mod create;
 mod follow;
 
-use std::time::SystemTime;
-
 use error_stack::Report;
 use kernel::{
     community::{DependOnLocalActorProvider, LocalActor, LocalActorProvider},
     id::{ActivityId, ActorId},
     intake::RemoteActor,
+    jiff::Timestamp,
     note::ReceiveNote,
     producer::{AcceptFederation, Follow},
 };
@@ -114,7 +113,7 @@ pub trait IntakeService:
     fn accept_create(
         &self,
         create: IdentifiedCreate,
-        received_at: SystemTime,
+        received_at: Timestamp,
     ) -> impl Future<Output = Result<(), Report<ApplicationError>>> + Send {
         async move {
             if !create.is_by_its_actor() {

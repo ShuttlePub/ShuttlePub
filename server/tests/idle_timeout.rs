@@ -29,7 +29,6 @@ use server::{
 };
 use support::{
     activity::{LOCAL_ACTOR, follow},
-    clock::{FixedClock, test_now},
     peer::{Peer, valid_peer},
     postgres::{TEST_IDLE_TIMEOUT, TestDatabase},
     signing::{InboxRequest, signed},
@@ -59,8 +58,8 @@ struct Running {
 }
 
 /// Assembles the application on `database` the way `main` does, allowing
-/// every one of `peers`, with the test idle timeout and a clock fixed at
-/// [`test_now`], and starts the Accept delivery.
+/// every one of `peers`, with the test idle timeout, and starts the Accept
+/// delivery.
 async fn start(database: &TestDatabase, peers: &[&Peer]) -> Result<Running, Box<dyn Error>> {
     let origins = peers
         .iter()
@@ -79,10 +78,8 @@ async fn start(database: &TestDatabase, peers: &[&Peer]) -> Result<Running, Box<
     let system = server::database::event_source_system(pool.clone(), TEST_IDLE_TIMEOUT)
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let app = AppModule::new(
-        Handler::with_clock(config, key, system, FixedClock(test_now()))
-            .map_err(|error| format!("{error:?}"))?,
-    );
+    let app =
+        AppModule::new(Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?);
     let delivery = delivery::spawn_accept_delivery(&app, PoolTransactions::new(pool)).await;
     Ok(Running {
         router: server::router(app.clone()),

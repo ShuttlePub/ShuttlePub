@@ -2,14 +2,11 @@
 //! recorded the first time it arrives; every later arrival succeeds without
 //! adding an event, whichever activity carried it.
 
-use std::{
-    error::Error,
-    fmt::Debug,
-    time::{Duration, SystemTime},
-};
+use std::{error::Error, fmt::Debug};
 
 use kernel::{
     id::{ActivityId, ActorId},
+    jiff::Timestamp,
     note::{Note, NoteEvent, ReceiveNote},
 };
 use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event, Format};
@@ -32,7 +29,7 @@ fn receive(n: u32) -> Result<ReceiveNote, Box<dyn Error>> {
         note: ActivityId::parse(NOTE_ID).map_err(|report| format!("{report:?}"))?,
         author: ActorId::parse(AUTHOR).map_err(|report| format!("{report:?}"))?,
         producer: "remote.example".to_owned(),
-        received_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + u64::from(n)),
+        received_at: Timestamp::constant(1_790_003_200 + i64::from(n), 0),
         raw,
     })
 }
@@ -130,7 +127,7 @@ fn note_event_is_stored_in_its_fixed_json_shape() -> TestResult {
         r#""note":"https://remote.example/notes/1","#,
         r#""author":"https://remote.example/users/alice","#,
         r#""producer":"remote.example","#,
-        r#""received_at":{"secs_since_epoch":1790000001,"nanos_since_epoch":0},"#,
+        r#""received_at":"2026-09-21T15:06:41Z","#,
         r#""raw":"{\"id\":\"https://remote.example/creates/1\",\"type\":\"Create\",\"actor\":\"https://remote.example/users/alice\",\"object\":{\"id\":\"https://remote.example/notes/1\",\"type\":\"Note\",\"attributedTo\":\"https://remote.example/users/alice\"}}"}"#,
     );
 

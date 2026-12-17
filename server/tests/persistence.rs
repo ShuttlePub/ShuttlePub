@@ -9,7 +9,7 @@
 
 mod support;
 
-use std::{error::Error, time::SystemTime};
+use std::error::Error;
 
 use nitinol::sqlx::sqlx::{self, AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use reqwest::StatusCode;
@@ -29,14 +29,13 @@ const NOTE: &str = "shuttlepub.note.v1";
 
 /// Sends `activity`, signed by `peer`, to the binary's inbox. The request
 /// keeps the `Host` it was signed for rather than the loopback address, and
-/// is dated with the system's time, which the binary's clock reads.
+/// is dated the time it is signed.
 async fn post_inbox(
     server: &ServerProcess,
     peer: &Peer,
     activity: &Value,
 ) -> Result<StatusCode, Box<dyn Error>> {
-    let signing = Signing::for_peer(peer).dated(SystemTime::now());
-    let request = sign(serde_json::to_vec(activity)?, &signing).await?;
+    let request = sign(serde_json::to_vec(activity)?, &Signing::for_peer(peer)).await?;
     let response = reqwest::Client::builder()
         .no_proxy()
         .build()?

@@ -13,8 +13,10 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use kernel::intake::{DependOnHttpSignatureVerifier, HttpSignatureVerifier, RemoteActor};
-use port::clock::DependOnClock;
+use kernel::{
+    intake::{DependOnHttpSignatureVerifier, HttpSignatureVerifier, RemoteActor},
+    jiff::Timestamp,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -91,7 +93,7 @@ pub(crate) async fn receive(
     match activity {
         IdentifiedActivity::Follow(follow) => intake.accept_follow(follow).await?,
         IdentifiedActivity::Create(create) => {
-            intake.accept_create(create, app.clock().now()).await?
+            intake.accept_create(create, Timestamp::now()).await?
         }
     }
     Ok(StatusCode::ACCEPTED)

@@ -4,5 +4,7 @@
   "kernel::id::<impl serde::Deserialize for ActivityId>::deserialize": "d50763b9cac511f81aef4e88437d091c7c0e54fbba05070ffdaebdffceb1d8a5",
   "kernel::id::<impl serde::Deserialize for ActorId>::deserialize": "948f3a3b5740fdba5077768c14dfe54975b15b20dfb8ab99b0fd882f55fbfd7f",
   "kernel::id::<impl serde::Serialize for ActivityId>::serialize": "7edd1a543b13b532876efe205b17c65c941aee5297aa36ca69e363b1f5a307a4",
-  "kernel::id::<impl serde::Serialize for ActorId>::serialize": "7edd1a543b13b532876efe205b17c65c941aee5297aa36ca69e363b1f5a307a4"
+  "kernel::id::<impl serde::Serialize for ActorId>::serialize": "7edd1a543b13b532876efe205b17c65c941aee5297aa36ca69e363b1f5a307a4",
+  "kernel::id::ActivityId::parse": "a6a2ba6cddd2f305c34be4d70c564009f0efa21ca0fa7e85386a928956efcb24",
+  "kernel::id::ActorId::parse": "a6a2ba6cddd2f305c34be4d70c564009f0efa21ca0fa7e85386a928956efcb24"
 }

@@ -11,6 +11,7 @@ name = "kernel"
 bytes.workspace = true
 error-stack.workspace = true
 http.workspace = true
+jiff.workspace = true
 nitinol = { workspace = true, features = ["contract"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -9,10 +9,11 @@
 //! federation, after the Follow has been answered, so tests wait for it with a
 //! deadline.
 //!
-//! The application's clock reads a fixed time (`support::clock`), and every
-//! request is dated that time unless a test dates it otherwise, so whether a
-//! `Date` is inside the window depends on what the test wrote and not on how
-//! long the test takes.
+//! Every request is dated the time it is signed unless a test dates it
+//! otherwise, and a test that dates it otherwise moves it an hour, so whether
+//! a `Date` is inside the window does not depend on how long the test takes.
+//! Where the window ends, to the second, is checked against a chosen "now" in
+//! the driver's verifier tests.
 //!
 //! `order_` tests pin which answer wins when one request trips several checks.
 
@@ -33,7 +34,10 @@ use http_msgsign_draft::{
     errors::VerificationError,
     sign::{VerifierKey, headers::SignatureInput},
 };
-use kernel::note::NoteEvent;
+use kernel::{
+    jiff::{SignedDuration, Timestamp, fmt::rfc2822::DateTimeParser},
+    note::NoteEvent,
+};
 use nitinol::{
     contract::{Codec, Event},
     eventsource::{Shutdown, system::EventSourceSystem},
@@ -57,7 +61,6 @@ use support::{
         LOCAL_ACTOR, LOCAL_HOST, PUBLIC, PUBLIC_BARE, PUBLIC_COMPACT, addressed, create, create_by,
         follow, note, note_by,
     },
-    clock::{FixedClock, test_now},
     peer::{
         ActorReply, Peer, actor_document, padded_json, peer_serving, peer_with_broken_public_key,
         spawn_peer, unresponsive_peer, valid_peer,
@@ -134,8 +137,7 @@ impl LocalApp {
 }
 
 /// Assembles the application the way `main` does, reading the settings from
-/// `vars` instead of the process environment and the time from a clock fixed
-/// at [`test_now`], and starts the Accept delivery.
+/// `vars` instead of the process environment, and starts the Accept delivery.
 async fn local_app(vars: &[(&str, &str)]) -> Result<LocalApp, String> {
     let config = driver::config::Config::from_lookup(|name: &str| {
         vars.iter()
@@ -154,8 +156,7 @@ async fn local_app(vars: &[(&str, &str)]) -> Result<LocalApp, String> {
     let system = server::database::event_source_system(pool.clone(), TEST_IDLE_TIMEOUT)
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let handler = Handler::with_clock(config, key, system, FixedClock(test_now()))
-        .map_err(|error| format!("{error:?}"))?;
+    let handler = Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?;
     let app = AppModule::new(handler);
     let reaction = delivery::spawn_accept_delivery(&app, PoolTransactions::new(pool)).await;
     let system = app.event_source_system().clone();
@@ -429,7 +430,7 @@ async fn delivered_accept_is_signed_by_the_published_local_key() -> TestResult {
         "application/activity+json"
     );
     assert_eq!(delivery.headers[header::HOST], peer.authority());
-    httpdate::parse_http_date(delivery.headers[header::DATE].to_str()?)?;
+    DateTimeParser::new().parse_timestamp(delivery.headers[header::DATE].to_str()?)?;
     let fields = signature_fields(&delivery.headers)?;
     assert_eq!(field(&fields, "algorithm"), Some("rsa-sha256"));
     let key_id = format!("{LOCAL_ACTOR}#main-key");
@@ -742,126 +743,144 @@ async fn unparseable_date_is_rejected_with_401() -> TestResult {
     app.close().await
 }
 
+/// An hour after the time it is read: far enough outside the window that
+/// however long a test takes to send a request dated so, it stays outside.
+fn an_hour_from_now() -> Timestamp {
+    Timestamp::now() + SignedDuration::from_hours(1)
+}
+
 #[tokio::test]
-async fn date_more_than_300_seconds_from_the_receiver_clock_is_rejected_with_401() -> TestResult {
+async fn date_of_the_time_of_sending_is_accepted_with_202() -> TestResult {
+    // Given a genuine signature over a Date of the time it is sent.
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
-    let skew = Duration::from_secs(310);
-    let behind = test_now().checked_sub(skew).ok_or("clock before epoch")?;
-    for (label, at) in [("ahead", test_now() + skew), ("behind", behind)] {
-        // Given a genuine signature over a Date 310 seconds `label` the time
-        // the application's clock reads.
-        let signing = Signing::for_peer(&peer).dated(at);
-        let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
+    let signing = Signing::for_peer(&peer).dated(Timestamp::now());
+    let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
-        // When it is posted.
-        let status = post_inbox(&app, request).await?;
+    // When it is posted.
+    let status = post_inbox(&app, request).await?;
 
-        // Then it is unauthorized.
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
-    }
-    assert_nothing_delivered(&peer)?;
+    // Then it is accepted.
+    assert_eq!(status, StatusCode::ACCEPTED);
     app.close().await
 }
 
 #[tokio::test]
-async fn date_within_300_seconds_of_the_receiver_clock_is_accepted_in_both_directions() -> TestResult
-{
+async fn date_in_an_obsolete_http_date_format_is_accepted_with_202() -> TestResult {
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
-    let skew = Duration::from_secs(250);
-    let behind = test_now().checked_sub(skew).ok_or("clock before epoch")?;
-    for (label, at) in [("ahead", test_now() + skew), ("behind", behind)] {
-        // Given a genuine signature over a Date 250 seconds `label` the time
-        // the application's clock reads.
-        let signing = Signing::for_peer(&peer).dated(at);
+    let now = Timestamp::now();
+    for date in [
+        now.strftime("%A, %d-%b-%y %H:%M:%S GMT").to_string(),
+        now.strftime("%a %b %e %H:%M:%S %Y").to_string(),
+    ] {
+        // Given a genuine signature over a Date of the time it is sent,
+        // written in an obsolete HTTP date format.
+        let signing = Signing {
+            date: Some(date.clone()),
+            ..Signing::for_peer(&peer)
+        };
         let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
         // When it is posted.
         let status = post_inbox(&app, request).await?;
 
         // Then it is accepted.
-        assert_eq!(status, StatusCode::ACCEPTED, "{label}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{date}");
     }
     app.close().await
 }
 
 #[tokio::test]
-async fn follow_dated_past_the_window_is_rejected_however_long_after_signing_it_is_sent()
+async fn date_an_hour_away_from_the_time_of_sending_is_rejected_with_401_in_both_directions()
 -> TestResult {
-    // Given a Follow signed over a Date 310 seconds ahead of the time the
-    // receiver's clock reads, before the receiver exists.
     let peer = valid_peer().await?;
-    let signing = Signing::for_peer(&peer).dated(test_now() + Duration::from_secs(310));
-    let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
-
-    // When it is sent only once the receiver has been assembled, migrated
-    // and started, however long that took. The receiver's clock reads the
-    // same time whenever it is read, so time passing in between, ten seconds
-    // or more, brings no Date closer to it.
     let app = app_for(&peer).await?;
-    let status = post_inbox(&app, request).await?;
+    for (label, offset) in [
+        ("ahead", SignedDuration::from_hours(1)),
+        ("behind", SignedDuration::from_hours(-1)),
+    ] {
+        // Given a genuine signature over a Date an hour `label` the time it
+        // is sent.
+        let signing = Signing::for_peer(&peer).dated(Timestamp::now() + offset);
+        let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
-    // Then it is unauthorized.
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(app.recorded_nothing().await?, "something was recorded");
+        // When it is posted.
+        let status = post_inbox(&app, request).await?;
+
+        // Then it is unauthorized, and nothing is recorded.
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+        assert!(
+            app.recorded_nothing().await?,
+            "{label}: something was recorded"
+        );
+    }
     assert_nothing_delivered(&peer)?;
     app.close().await
 }
 
 #[tokio::test]
-async fn delivered_accept_is_dated_by_the_application_clock() -> TestResult {
-    // Given an application whose clock reads `test_now`.
+async fn delivered_accept_is_dated_the_time_it_is_signed() -> TestResult {
     let peer = valid_peer().await?;
     let app = app_for(&peer).await?;
 
     // When a signed Follow is accepted and its Accept delivered.
+    let before = Timestamp::now();
     let status = post_inbox(&app, signed(&peer, &follow(&peer, 1)).await?).await?;
     assert_eq!(status, StatusCode::ACCEPTED);
     peer.wait_for_deliveries(1).await?;
+    let after = Timestamp::now();
 
-    // Then the Accept is dated the time that clock reads.
+    // Then the Accept is dated, as an HTTP date in GMT, a time between the
+    // Follow being posted and the Accept arriving. An HTTP date has
+    // one-second resolution, so it is compared with `before` by its second.
     let delivery = peer
         .deliveries()?
         .into_iter()
         .next()
         .ok_or("Accept was not delivered")?;
-    assert_eq!(
-        delivery.headers[header::DATE].to_str()?,
-        httpdate::fmt_http_date(test_now())
+    let written = delivery.headers[header::DATE].to_str()?;
+    assert!(written.ends_with(" GMT"), "{written} is not an IMF-fixdate");
+    let date = DateTimeParser::new().parse_timestamp(written)?;
+    assert!(
+        before.as_second() <= date.as_second() && date <= after,
+        "{date} is not between {before} and {after}"
     );
     app.close().await
 }
 
 #[tokio::test]
-async fn received_note_is_recorded_at_the_time_the_application_clock_reads() -> TestResult {
-    // Given an application whose clock reads `test_now`, and a service whose
-    // federation it accepted.
+async fn received_note_is_recorded_at_the_time_it_is_received() -> TestResult {
+    // Given a service whose federation the application accepted.
     let peer = valid_peer().await?;
     let app = accepted_app(&peer).await?;
 
     // When the service posts a public Create.
+    let before = Timestamp::now();
     let status = post_inbox(&app, signed_create(&peer, 1).await?).await?;
+    let after = Timestamp::now();
 
-    // Then the Note is recorded as received at the time that clock reads.
+    // Then the Note is recorded, as JSON at revision 1, as received at a
+    // time between the Create being posted and being answered.
     assert_eq!(status, StatusCode::ACCEPTED);
     let pool = app.database.connect().await?;
-    let payloads: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT payload FROM nitinol_journal WHERE event_type LIKE $1")
-            .bind(format!("{NOTE}.%"))
-            .fetch_all(&pool)
-            .await?;
-    let received_at = payloads
-        .iter()
-        .map(|payload| {
-            <<NoteEvent as Event>::Codec as Codec<NoteEvent>>::decode(payload).map(|event| {
-                match event {
-                    NoteEvent::Received { received_at, .. } => received_at,
-                }
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(received_at, [test_now()]);
+    let rows: Vec<(Vec<u8>, String, i32)> = sqlx::query_as(
+        "SELECT payload, content_type, revision FROM nitinol_journal WHERE event_type LIKE $1",
+    )
+    .bind(format!("{NOTE}.%"))
+    .fetch_all(&pool)
+    .await?;
+    let [(payload, content_type, revision)] = rows.as_slice() else {
+        return Err(format!("{} Note events were recorded", rows.len()).into());
+    };
+    assert_eq!(content_type, "application/json");
+    assert_eq!(*revision, 1);
+    let NoteEvent::Received { received_at, .. } =
+        <<NoteEvent as Event>::Codec as Codec<NoteEvent>>::decode(payload)?;
+    assert!(
+        before <= received_at && received_at <= after,
+        "{received_at} is not between {before} and {after}"
+    );
     app.close().await
 }
 
@@ -1439,7 +1458,7 @@ async fn order_algorithm_check_wins_over_public_key_parsing() -> TestResult {
 async fn order_date_check_wins_over_public_key_parsing() -> TestResult {
     let peer = peer_with_broken_public_key().await?;
     let app = app_for(&peer).await?;
-    let signing = Signing::for_peer(&peer).dated(test_now() + Duration::from_secs(310));
+    let signing = Signing::for_peer(&peer).dated(an_hour_from_now());
     let request = sign(serde_json::to_vec(&follow(&peer, 1))?, &signing).await?;
 
     assert_eq!(post_inbox(&app, request).await?, StatusCode::UNAUTHORIZED);
@@ -1554,7 +1573,7 @@ async fn follow_refused_by_any_check_records_nothing_and_delivers_nothing() -> T
             "Date outside the window",
             sign(
                 body.clone(),
-                &Signing::for_peer(&peer).dated(test_now() + Duration::from_secs(310)),
+                &Signing::for_peer(&peer).dated(an_hour_from_now()),
             )
             .await?,
             StatusCode::UNAUTHORIZED,
@@ -1830,7 +1849,7 @@ async fn create_failing_the_signature_checks_is_answered_like_a_follow() -> Test
     missing_signature.headers.remove("signature");
     let mut body_changed = signed_create(&peer, 1).await?;
     body_changed.body = Bytes::from(serde_json::to_vec(&create(&peer, 2, &note(&peer, 2)))?);
-    let skewed = test_now() + Duration::from_secs(310);
+    let skewed = an_hour_from_now();
     let cases = [
         ("no signature", missing_signature),
         (

@@ -13,7 +13,7 @@
 use std::{
     error::Error,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use application::{
@@ -31,6 +31,7 @@ use kernel::{
     community::{DependOnLocalActorProvider, LocalActor, LocalActorProvider, PublicKey},
     id::{ActivityId, ActorId},
     intake::RemoteActor,
+    jiff::Timestamp,
     note::{Note, NoteEvent, ReceiveNote},
     producer::{Accept, AcceptFederation, IsAccepted, Producer, ProducerEvent},
 };
@@ -321,7 +322,7 @@ impl Fakes {
             .identify_create(public_create(actor, n)?, key_id)
             .await
             .map_err(unexpected)?;
-        let received_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+        let received_at = Timestamp::constant(1_790_000_000, 0);
         self.accept_create(identified, received_at)
             .await
             .map_err(unexpected)
@@ -596,7 +597,7 @@ async fn note_whose_first_write_collides_is_known_and_recorded_once() -> TestRes
         note: ActivityId::parse("https://remote.example/notes/1").map_err(unexpected)?,
         author: ActorId::parse(FOLLOWER).map_err(unexpected)?,
         producer: "remote.example".to_owned(),
-        received_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000),
+        received_at: Timestamp::constant(1_790_000_000, 0),
         raw: "{}".to_owned(),
     };
     let id = Note::aggregate_id(&command.note);
@@ -673,7 +674,7 @@ async fn wait_until_note_stopped(fakes: &Fakes, actor: &str, n: u32) -> TestResu
         note: note.clone(),
         author: ActorId::parse(actor).map_err(unexpected)?,
         producer: "probe".to_owned(),
-        received_at: SystemTime::UNIX_EPOCH,
+        received_at: Timestamp::UNIX_EPOCH,
         raw: "{}".to_owned(),
     };
     wait_until_stopped(&format!("the Note {}", note.as_str()), async || match fakes

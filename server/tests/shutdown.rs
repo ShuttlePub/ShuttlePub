@@ -22,7 +22,6 @@ use server::{
 };
 use support::{
     activity::{LOCAL_ACTOR, follow},
-    clock::{FixedClock, test_now},
     peer::{Peer, held_peer, valid_peer},
     postgres::{TEST_IDLE_TIMEOUT, TestDatabase},
     signing::{InboxRequest, signed},
@@ -52,8 +51,8 @@ struct Serving {
 }
 
 /// Assembles the application on `database` the way `main` does, allowing
-/// `peer`, with a clock fixed at [`test_now`], starts the Accept delivery and
-/// serves it on a loopback port until the returned signal is sent.
+/// `peer`, starts the Accept delivery and serves it on a loopback port until
+/// the returned signal is sent.
 async fn serve(database: &TestDatabase, peer: &Peer) -> Result<Serving, Box<dyn Error>> {
     let vars = [
         (ACTOR_ENV, LOCAL_ACTOR),
@@ -70,10 +69,8 @@ async fn serve(database: &TestDatabase, peer: &Peer) -> Result<Serving, Box<dyn 
     let system = server::database::event_source_system(pool.clone(), TEST_IDLE_TIMEOUT)
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let app = AppModule::new(
-        Handler::with_clock(config, key, system, FixedClock(test_now()))
-            .map_err(|error| format!("{error:?}"))?,
-    );
+    let app =
+        AppModule::new(Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?);
     let accept_delivery = delivery::spawn_accept_delivery(&app, PoolTransactions::new(pool)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

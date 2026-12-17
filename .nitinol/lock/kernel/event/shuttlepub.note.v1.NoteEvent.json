@@ -3,7 +3,7 @@
   "path": "shuttlepub.note.v1.NoteEvent",
   "revision": 1,
   "content_type": "application/json",
-  "shape_sha256": "41aaba7b9f4978f9148402ae5d228f2d632bc3b073fe816d2f1344e99886cf99",
+  "shape_sha256": "f830b2cb999d054712fd9f6c65a2efbed024e6c99d7bcac7bc85ab668dbe33dd",
   "shape": {
     "node": "enum",
     "attrs": [
@@ -90,7 +90,7 @@
             "name": "received_at",
             "type": {
               "node": "type",
-              "path": "std::time::SystemTime"
+              "path": "jiff::timestamp::Timestamp"
             }
           },
           {
