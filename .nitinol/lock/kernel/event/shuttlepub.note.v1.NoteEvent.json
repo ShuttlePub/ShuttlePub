@@ -1,0 +1,114 @@
+{
+  "kind": "event",
+  "path": "shuttlepub.note.v1.NoteEvent",
+  "revision": 1,
+  "content_type": "application/json",
+  "shape_sha256": "f830b2cb999d054712fd9f6c65a2efbed024e6c99d7bcac7bc85ab668dbe33dd",
+  "shape": {
+    "node": "enum",
+    "attrs": [
+      "serde(tag = \"type\")"
+    ],
+    "variants": [
+      {
+        "name": "Received",
+        "fields": [
+          {
+            "name": "activity",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "note",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "author",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "producer",
+            "type": {
+              "node": "type",
+              "path": "alloc::string::String"
+            }
+          },
+          {
+            "name": "received_at",
+            "type": {
+              "node": "type",
+              "path": "jiff::timestamp::Timestamp"
+            }
+          },
+          {
+            "name": "raw",
+            "type": {
+              "node": "type",
+              "path": "alloc::string::String"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "info": {
+    "type": "kernel::note::event::NoteEvent",
+    "codec": "kernel::codec::JsonCodec",
+    "crate": "kernel",
+    "serialize": "derived",
+    "deserialize": "derived"
+  }
+}

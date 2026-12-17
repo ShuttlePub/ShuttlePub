@@ -17,9 +17,10 @@ error-stack = "0.6"
 http = "1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
-nitinol = "0.8.0"
+nitinol = "0.11.0"
 async-trait = "0.1"
 futures-util = "0.3"
+jiff = { version = "1.1.1", features = ["serde"] }
 kernel = { package = "shuttlepub-kernel", path = "kernel" }
 port = { package = "shuttlepub-port", path = "port" }
 application = { package = "shuttlepub-application", path = "application" }

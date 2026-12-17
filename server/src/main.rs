@@ -10,7 +10,8 @@ use server::{
 
 /// Starts in this order: settings, signing key, database connection and
 /// migration, event-sourcing system, Accept delivery, HTTP listener; and on
-/// Ctrl-C stops the listener before the Accept delivery.
+/// Ctrl-C stops the listener, then the Accept delivery, then the
+/// event-sourcing system (see `server::serve`).
 #[tokio::main]
 async fn main() -> Result<(), Report<ServerError>> {
     tracing_subscriber::fmt()
@@ -32,7 +33,7 @@ async fn main() -> Result<(), Report<ServerError>> {
         })?
         .to_owned();
     let pool = database::connect(&database_url).await?;
-    let system = database::event_source_system(pool.clone()).await?;
+    let system = database::event_source_system(pool.clone(), database::IDLE_TIMEOUT).await?;
     let app = AppModule::new(Handler::new(config, key, system)?);
     let accept_delivery = delivery::spawn_accept_delivery(&app, PoolTransactions::new(pool)).await;
     let listener = tokio::net::TcpListener::bind(app.app_config().bind_address())
@@ -40,15 +41,10 @@ async fn main() -> Result<(), Report<ServerError>> {
         .change_context(ServerError::Bind)?;
     let address = listener.local_addr().change_context(ServerError::Bind)?;
     tracing::info!(%address, "development server listening; the signing key is ephemeral");
-    let served = axum::serve(listener, server::router(app))
-        .with_graceful_shutdown(async {
-            if let Err(error) = tokio::signal::ctrl_c().await {
-                tracing::error!(%error, "shutdown signal failed");
-            }
-        })
-        .await
-        .change_context(ServerError::Serve);
-    let stopped = accept_delivery.stop().await;
-    served?;
-    stopped
+    server::serve(listener, app, accept_delivery, async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "shutdown signal failed");
+        }
+    })
+    .await
 }

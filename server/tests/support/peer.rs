@@ -21,6 +21,7 @@ use rsa::{
     pkcs8::{EncodePublicKey, LineEnding},
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::wait::{REACTION_DEADLINE, eventually};
 
@@ -74,11 +75,12 @@ impl IntoResponse for ActorReply {
 }
 
 /// How the remote `POST /inbox` answers a delivery it has recorded.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum InboxReply {
     Status(StatusCode),
-    /// Never answers, like a service that accepted the connection and hung.
-    Hang,
+    /// Answers `202 Accepted` only once the gate is opened or dropped, like a
+    /// service that accepted the connection and hung.
+    Held(watch::Receiver<bool>),
 }
 
 #[derive(Clone)]
@@ -201,6 +203,37 @@ pub async fn spawn_peer_with_inbox(
     actor: impl FnOnce(&str) -> Result<ActorReply, Box<dyn Error>>,
     inbox: InboxReply,
 ) -> Result<Peer, Box<dyn Error>> {
+    spawn(actor, inbox, None).await
+}
+
+/// Holds each request its peer answers, once counted or recorded, until
+/// [`open`](Self::open) is called or the gate is dropped. Keeps a request the
+/// local application makes to the peer in flight.
+pub struct Gate(watch::Sender<bool>);
+
+impl Gate {
+    pub fn open(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// A valid peer whose `GET /actor` answers only once its gate is opened.
+pub async fn held_peer() -> Result<(Peer, Gate), Box<dyn Error>> {
+    let (open, opened) = watch::channel(false);
+    let peer = spawn(
+        |origin| Ok(ActorReply::json(&actor_document(origin)?)?),
+        InboxReply::Status(StatusCode::ACCEPTED),
+        Some(opened),
+    )
+    .await?;
+    Ok((peer, Gate(open)))
+}
+
+async fn spawn(
+    actor: impl FnOnce(&str) -> Result<ActorReply, Box<dyn Error>>,
+    inbox: InboxReply,
+    gate: Option<watch::Receiver<bool>>,
+) -> Result<Peer, Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let reply = actor(&origin)?;
@@ -215,7 +248,15 @@ pub async fn spawn_peer_with_inbox(
                 move || {
                     log.actor_fetches.fetch_add(1, Ordering::SeqCst);
                     let reply = reply.clone();
-                    async move { reply }
+                    let gate = gate.clone();
+                    async move {
+                        if let Some(mut gate) = gate {
+                            // A dropped gate releases the fetch as opening it
+                            // does: nothing is left to hold it for.
+                            let _ = gate.wait_for(|open| *open).await;
+                        }
+                        reply
+                    }
                 }
             }),
         )
@@ -247,11 +288,17 @@ pub async fn spawn_peer_with_inbox(
                         .lock()
                         .map(|mut deliveries| deliveries.push(Delivery { headers, body }))
                         .is_ok();
+                    let inbox = inbox.clone();
                     async move {
                         match (recorded, inbox) {
                             (false, _) => StatusCode::INTERNAL_SERVER_ERROR,
                             (true, InboxReply::Status(status)) => status,
-                            (true, InboxReply::Hang) => std::future::pending().await,
+                            (true, InboxReply::Held(mut gate)) => {
+                                // A dropped gate releases the delivery as
+                                // opening it does.
+                                let _ = gate.wait_for(|open| *open).await;
+                                StatusCode::ACCEPTED
+                            }
                         }
                     }
                 }
@@ -281,13 +328,16 @@ pub async fn valid_peer() -> Result<Peer, Box<dyn Error>> {
     peer_serving(|_, _| {}).await
 }
 
-/// A valid actor whose inbox records each Accept and never answers it.
-pub async fn unresponsive_peer() -> Result<Peer, Box<dyn Error>> {
-    spawn_peer_with_inbox(
+/// A valid actor whose inbox records each Accept and answers it only once the
+/// gate is opened, so a test opens it before stopping what delivers.
+pub async fn unresponsive_peer() -> Result<(Peer, Gate), Box<dyn Error>> {
+    let (open, opened) = watch::channel(false);
+    let peer = spawn_peer_with_inbox(
         |origin| Ok(ActorReply::json(&actor_document(origin)?)?),
-        InboxReply::Hang,
+        InboxReply::Held(opened),
     )
-    .await
+    .await?;
+    Ok((peer, Gate(open)))
 }
 
 pub async fn peer_with_broken_public_key() -> Result<Peer, Box<dyn Error>> {

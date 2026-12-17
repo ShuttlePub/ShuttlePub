@@ -54,7 +54,8 @@ async fn binary_serves_default_actor_and_rejects_unsigned_inbox() -> TestResult 
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
-    Ok(())
+    drop(server);
+    database.remove().await
 }
 
 #[tokio::test]
@@ -65,10 +66,8 @@ async fn binary_refuses_to_start_with_an_invalid_remote_origin() -> TestResult {
     Ok(())
 }
 
-// ------------------------------------------------------------------------ R7 ----
-
 #[tokio::test]
-async fn r07_binary_starts_on_an_empty_database_and_again_on_the_same_one() -> TestResult {
+async fn binary_starts_on_an_empty_database_and_again_on_the_same_one() -> TestResult {
     // Given a database nothing has been migrated into.
     let database = TestDatabase::create().await?;
     let vars = [
@@ -86,12 +85,11 @@ async fn r07_binary_starts_on_an_empty_database_and_again_on_the_same_one() -> T
     // Then both starts serve requests.
     assert_eq!(first_status, reqwest::StatusCode::OK);
     assert_eq!(actor_status(&second).await?, reqwest::StatusCode::OK);
-    Ok(())
+    drop(second);
+    database.remove().await
 }
 
-// ------------------------------------------------------------------------ R8 ----
-
-/// R8: the binary exits with an error and never reports a listening address.
+/// The binary exits with an error and never reports a listening address.
 fn assert_refused_to_start(status: std::process::ExitStatus, log: &[String]) {
     assert!(!status.success(), "exit status {status}");
     let listening: Vec<&String> = log
@@ -102,7 +100,7 @@ fn assert_refused_to_start(status: std::process::ExitStatus, log: &[String]) {
 }
 
 #[tokio::test]
-async fn r08_binary_refuses_to_start_without_a_database_url() -> TestResult {
+async fn binary_refuses_to_start_without_a_database_url() -> TestResult {
     // Given every setting but SHUTTLEPUB_DATABASE_URL.
     let vars = [
         (BIND, "127.0.0.1:0"),
@@ -118,7 +116,7 @@ async fn r08_binary_refuses_to_start_without_a_database_url() -> TestResult {
 }
 
 #[tokio::test]
-async fn r08_binary_refuses_to_start_when_the_database_cannot_be_reached() -> TestResult {
+async fn binary_refuses_to_start_when_the_database_cannot_be_reached() -> TestResult {
     // Given a database URL on a port nothing listens on.
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = closed.local_addr()?.port();

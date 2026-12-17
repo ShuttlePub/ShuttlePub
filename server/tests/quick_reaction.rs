@@ -1114,19 +1114,21 @@ fn scenarios_follow_the_documented_semantics_and_the_schema() -> TestResult {
 
 // --------------------------------------------------------------- routes ----
 
-async fn app() -> Result<Router, Box<dyn std::error::Error>> {
+/// The router, and the database it runs on, which is removed once dropped.
+async fn app() -> Result<(Router, support::postgres::TestDatabase), Box<dyn std::error::Error>> {
     let config = driver::config::Config::from_lookup(|name: &str| {
         (name == "SHUTTLEPUB_ACTOR").then(|| "https://local.example/actor".to_owned())
     })
     .map_err(|error| format!("{error:?}"))?;
     let key = driver::keys::DevelopmentKey::generate().map_err(|error| format!("{error:?}"))?;
-    let system = support::postgres::TestDatabase::create()
-        .await?
-        .event_source_system()
-        .await?;
+    let database = support::postgres::TestDatabase::create().await?;
+    let system = database.event_source_system().await?;
     let handler =
         server::app::Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?;
-    Ok(server::router(server::app::AppModule::new(handler)))
+    Ok((
+        server::router(server::app::AppModule::new(handler)),
+        database,
+    ))
 }
 
 const ROUTES: [(&str, &str, &str); 5] = [
@@ -1194,7 +1196,7 @@ async fn assert_not_implemented(
 
 #[tokio::test]
 async fn all_quick_reaction_routes_answer_an_explicit_501() -> TestResult {
-    let app = app().await?;
+    let (app, _database) = app().await?;
     let spec = spec()?;
     for (method, template, operation_id) in ROUTES {
         let documented = &spec["paths"][template
@@ -1224,7 +1226,7 @@ async fn all_quick_reaction_routes_answer_an_explicit_501() -> TestResult {
 
 #[tokio::test]
 async fn unsupported_methods_are_not_part_of_the_contract() -> TestResult {
-    let app = app().await?;
+    let (app, _database) = app().await?;
     for (method, path) in [
         (
             "POST",

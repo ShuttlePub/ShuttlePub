@@ -2,17 +2,14 @@
 //! recorded the first time it arrives; every later arrival succeeds without
 //! adding an event, whichever activity carried it.
 
-use std::{
-    error::Error,
-    fmt::Debug,
-    time::{Duration, SystemTime},
-};
+use std::{error::Error, fmt::Debug};
 
 use kernel::{
     id::{ActivityId, ActorId},
+    jiff::Timestamp,
     note::{Note, NoteEvent, ReceiveNote},
 };
-use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event};
+use nitinol::contract::{Aggregate, Codec, Decider, Decision, Event, Format};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type NoteCodec = <NoteEvent as Event>::Codec;
@@ -32,7 +29,7 @@ fn receive(n: u32) -> Result<ReceiveNote, Box<dyn Error>> {
         note: ActivityId::parse(NOTE_ID).map_err(|report| format!("{report:?}"))?,
         author: ActorId::parse(AUTHOR).map_err(|report| format!("{report:?}"))?,
         producer: "remote.example".to_owned(),
-        received_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + u64::from(n)),
+        received_at: Timestamp::constant(1_790_003_200 + i64::from(n), 0),
         raw,
     })
 }
@@ -96,14 +93,25 @@ fn note_events_are_stored_under_the_shuttlepub_note_family() {
 }
 
 #[test]
+fn note_events_are_stored_as_json_at_revision_1() {
+    // A journal row carries both, and reading a row back checks them against
+    // the declaration, so they belong to the stored format.
+    assert_eq!(
+        <NoteCodec as Format>::CONTENT_TYPE.as_str(),
+        "application/json"
+    );
+    assert_eq!(<NoteEvent as Event>::REVISION, 1);
+}
+
+#[test]
 fn note_event_reads_back_as_it_was_written() -> TestResult {
     let events = run(&mut Note::default(), receive(1)?)?;
     let event = events.first().ok_or("no event recorded")?;
 
-    let written = NoteCodec::encode(event)?;
-    let read = NoteCodec::decode(&written)?;
+    let written = <NoteCodec as Codec<NoteEvent>>::encode(event)?;
+    let read = <NoteCodec as Codec<NoteEvent>>::decode(&written)?;
 
-    assert_eq!(NoteCodec::encode(&read)?, written);
+    assert_eq!(<NoteCodec as Codec<NoteEvent>>::encode(&read)?, written);
     Ok(())
 }
 
@@ -119,11 +127,17 @@ fn note_event_is_stored_in_its_fixed_json_shape() -> TestResult {
         r#""note":"https://remote.example/notes/1","#,
         r#""author":"https://remote.example/users/alice","#,
         r#""producer":"remote.example","#,
-        r#""received_at":{"secs_since_epoch":1790000001,"nanos_since_epoch":0},"#,
+        r#""received_at":"2026-09-21T15:06:41Z","#,
         r#""raw":"{\"id\":\"https://remote.example/creates/1\",\"type\":\"Create\",\"actor\":\"https://remote.example/users/alice\",\"object\":{\"id\":\"https://remote.example/notes/1\",\"type\":\"Note\",\"attributedTo\":\"https://remote.example/users/alice\"}}"}"#,
     );
 
-    assert_eq!(std::str::from_utf8(&NoteCodec::encode(event)?)?, stored);
-    assert_eq!(&NoteCodec::decode(stored.as_bytes())?, event);
+    assert_eq!(
+        std::str::from_utf8(&<NoteCodec as Codec<NoteEvent>>::encode(event)?)?,
+        stored
+    );
+    assert_eq!(
+        &<NoteCodec as Codec<NoteEvent>>::decode(stored.as_bytes())?,
+        event
+    );
     Ok(())
 }

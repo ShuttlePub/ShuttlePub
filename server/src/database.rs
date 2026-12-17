@@ -5,6 +5,8 @@
 //! The connection is made without TLS, because nitinol-sqlx enables none of
 //! sqlx's TLS features.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt};
 use nitinol::{
@@ -32,15 +34,27 @@ pub async fn connect(url: &str) -> Result<PgPool, Report<ServerError>> {
     Ok(pool)
 }
 
+/// How long an aggregate or projector may go without a message before it
+/// stops. A stopped aggregate is replayed by its next command; a stopped
+/// projector is started again when an event it follows is appended.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// The event-sourcing system whose every store is in the database `pool`
-/// reaches.
+/// reaches, whose aggregates and projectors stop after `idle_timeout`
+/// without a message.
 pub async fn event_source_system(
     pool: PgPool,
+    idle_timeout: Duration,
 ) -> Result<EventSourceSystem<PostgresStore>, Report<ServerError>> {
     let store = PostgresStore::new(pool).change_context(ServerError::Database)?;
-    Ok(EventSourceSystem::builder(ProcessSystem::new().await)
+    let processes = ProcessSystem::builder()
+        .with_default_idle_timeout(idle_timeout)
+        .build()
+        .await;
+    Ok(EventSourceSystem::builder(processes)
         .with_persistence(PersistenceProvider::new(store))
-        .build())
+        .build()
+        .await)
 }
 
 /// Transactions on the pool. The Accept delivery saves its position in one,

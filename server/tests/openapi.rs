@@ -14,19 +14,21 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-async fn app() -> Result<Router, Box<dyn std::error::Error>> {
+/// The router, and the database it runs on, which is removed once dropped.
+async fn app() -> Result<(Router, support::postgres::TestDatabase), Box<dyn std::error::Error>> {
     let config = driver::config::Config::from_lookup(|name: &str| {
         (name == "SHUTTLEPUB_ACTOR").then(|| "https://local.example/actor".to_owned())
     })
     .map_err(|error| format!("{error:?}"))?;
     let key = driver::keys::DevelopmentKey::generate().map_err(|error| format!("{error:?}"))?;
-    let system = support::postgres::TestDatabase::create()
-        .await?
-        .event_source_system()
-        .await?;
+    let database = support::postgres::TestDatabase::create().await?;
+    let system = database.event_source_system().await?;
     let handler =
         server::app::Handler::new(config, key, system).map_err(|error| format!("{error:?}"))?;
-    Ok(server::router(server::app::AppModule::new(handler)))
+    Ok((
+        server::router(server::app::AppModule::new(handler)),
+        database,
+    ))
 }
 
 fn generated_file() -> Result<String, std::io::Error> {
@@ -67,8 +69,8 @@ fn rendering_is_deterministic() -> TestResult {
 
 #[tokio::test]
 async fn served_schema_is_byte_identical_to_checked_in_file() -> TestResult {
-    let response = app()
-        .await?
+    let (app, _database) = app().await?;
+    let response = app
         .oneshot(Request::get("/openapi.json").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -297,7 +299,7 @@ fn schema_excludes_legacy_development_api() -> TestResult {
 #[tokio::test]
 async fn every_documented_route_is_an_explicit_501_stub() -> TestResult {
     let spec: Value = serde_json::from_str(&server::openapi::render()?)?;
-    let app = app().await?;
+    let (app, _database) = app().await?;
     let documented = operations(&spec);
     assert!(!documented.is_empty());
     for (method, path, _) in documented {

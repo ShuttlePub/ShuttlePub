@@ -6,6 +6,9 @@
 # - kernel does not depend, directly or transitively, on an async runtime, the
 #   event-sourcing runtime, a web framework, an HTTP client or a database
 #   driver;
+# - port, which holds only abstractions, does not depend, directly or
+#   transitively, on an async runtime, the event-sourcing runtime, a web
+#   framework, an HTTP client or a database driver;
 # - application does not depend, directly or transitively, on a web
 #   framework, an HTTP client or a database driver.
 # Every violation is printed, and the script exits non-zero when there is any.
@@ -31,6 +34,7 @@ declare -A required_workspace_deps=(
 
 declare -A forbidden_deps=(
   [shuttlepub-kernel]="tokio nitinol-runtime axum reqwest sqlx"
+  [shuttlepub-port]="tokio nitinol-runtime axum reqwest sqlx"
   [shuttlepub-application]="axum reqwest sqlx"
 )
 

@@ -1,6 +1,6 @@
 //! How a remote service signs a request to the local inbox.
 
-use std::{error::Error, time::SystemTime};
+use std::error::Error;
 
 use axum::{
     body::Bytes,
@@ -11,6 +11,7 @@ use http_msgsign_draft::{
     digest::{ContentHasher, Digest, DigestHash},
     sign::{RequestSign, SignatureParams, SignerKey},
 };
+use kernel::jiff::{Timestamp, fmt::rfc2822::DateTimePrinter};
 use rsa::{
     RsaPrivateKey,
     pkcs1v15::SigningKey,
@@ -61,7 +62,10 @@ impl SignerKey for RemoteSigner {
 }
 
 /// How the remote side signs a request to the local inbox. `for_peer` is a
-/// signature the local application must accept; tests change one aspect.
+/// signature the application must accept, dated the time it is made; tests
+/// change one aspect. A test that dates a request otherwise moves the `Date`
+/// far enough, an hour, that how long the test takes to send it does not
+/// change which side of the window it is on.
 pub struct Signing {
     pub key_id: String,
     pub algorithm: &'static str,
@@ -77,7 +81,7 @@ impl Signing {
             algorithm: "rsa-sha256",
             covered: REQUIRED_COMPONENTS.to_vec(),
             host: LOCAL_HOST.to_owned(),
-            date: Some(httpdate::fmt_http_date(SystemTime::now())),
+            date: Some(http_date(Timestamp::now())),
         }
     }
 
@@ -89,12 +93,23 @@ impl Signing {
         }
     }
 
-    pub fn dated(self, at: SystemTime) -> Self {
+    pub fn dated(self, at: Timestamp) -> Self {
         Self {
-            date: Some(httpdate::fmt_http_date(at)),
+            date: Some(http_date(at)),
             ..self
         }
     }
+}
+
+/// `at` as an HTTP date (IMF-fixdate), the form a `Date` header is written in.
+#[allow(
+    clippy::expect_used,
+    reason = "a test dates requests within years 0 to 9999"
+)]
+pub fn http_date(at: Timestamp) -> String {
+    DateTimePrinter::new()
+        .timestamp_to_rfc9110_string(&at)
+        .expect("a date within years 0 to 9999")
 }
 
 #[derive(Clone)]
@@ -147,7 +162,8 @@ pub async fn sign(body: Vec<u8>, signing: &Signing) -> Result<InboxRequest, Box<
     })
 }
 
-/// `activity`, correctly signed by the peer's `/actor`.
+/// `activity`, correctly signed by the peer's `/actor` and dated the time it
+/// is signed.
 pub async fn signed(peer: &Peer, activity: &Value) -> Result<InboxRequest, Box<dyn Error>> {
     sign(serde_json::to_vec(activity)?, &Signing::for_peer(peer)).await
 }

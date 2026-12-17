@@ -14,6 +14,16 @@ SHUTTLEPUB_DATABASE_URL=postgres://shuttlepub:shuttlepub@127.0.0.1:5432/shuttlep
 `docker compose down` stops PostgreSQL and keeps its data in the `postgres`
 volume; `docker compose down -v` removes the data too.
 
+A database that already holds events written before nitinol 0.11 cannot be
+migrated, and one that holds Notes received before `received_at` was stored as
+an RFC 3339 string cannot read them back (see Persistence). There is nothing in
+either to keep, so recreate it:
+
+```sh
+docker compose down -v
+docker compose up -d --wait
+```
+
 `SHUTTLEPUB_DATABASE_URL` is required: without it, or when the database cannot
 be reached or migrated, the server stops with an error before it listens. The
 connection is made without TLS (see Persistence). Defaults: `127.0.0.1:3000`,
@@ -38,17 +48,25 @@ Five crates, depending only downwards:
 
 | Crate | Holds | Workspace dependencies | nitinol features |
 | --- | --- | --- | --- |
-| `kernel` | The aggregates (`Producer`, `Note`), their commands, events and storage codecs, the values they are made of, the ports that are not external services (the local actor, HTTP signature verification) and `KernelError` | none | `contract` |
-| `port` | The ports whose implementations are mostly external services: delivering to a remote inbox, fetching a remote actor | `kernel` | none |
+| `kernel` | The aggregates (`Producer`, `Note`), their commands and events, the JSON codec the events are stored with, the values they are made of, the ports that are not external services (the local actor, HTTP signature verification) and `KernelError` | none | `contract` |
+| `port` | The ports whose implementations are external services: delivering to a remote inbox, fetching a remote actor | `kernel` | none |
 | `application` | Services, the reaction that delivers Accepts, the settings port (`AppConfig`) and `ApplicationError` | `kernel`, `port` | `eventsource` |
 | `driver` | Adapters implementing the ports (remote HTTP client, HTTP signatures, the in-memory signing key, the local actor), loading the settings, `DriverError` | `kernel`, `port` | none |
 | `server` | The composition root (`Handler`, `AppModule`), axum routes and middleware, the HTTP status mapping, the PostgreSQL wiring, starting the reaction, the `/api/v1` contract and `main` | `application`, `driver`, `kernel`, `port` | `eventsource`, `postgres` |
 
-`kernel` does not depend on tokio, `nitinol-runtime`, axum, reqwest or sqlx;
-`application` does not depend on axum, reqwest or sqlx
-(`scripts/ci/structural-checks.sh` checks both and the table above). Kernel
-types are never used as JSON: `server` and `driver` convert at their boundary
-with their own serde types, and the event codecs with private storage types.
+`kernel` and `port` do not depend on tokio, `nitinol-runtime`, axum, reqwest
+or sqlx; `application` does not depend on axum, reqwest or sqlx
+(`scripts/ci/structural-checks.sh` checks these and the table above). Kernel
+types are written as JSON only to be stored: the events derive serde, and
+`ActorId` and `ActivityId` implement it by hand, as the string they were given,
+checked again when read back. `server` and `driver` convert at their boundary
+with their own serde types.
+
+Time is jiff's: `kernel` depends on jiff (1.x, with its `serde` feature) and
+re-exports it as `kernel::jiff`, which the other crates use rather than
+depending on jiff themselves. A point in time is a `jiff::Timestamp` and a
+length of time one of jiff's duration types; `std::time::Duration` is left
+only where tokio, nitinol or reqwest ask for one.
 
 ### Modules
 
@@ -61,11 +79,11 @@ own.
 | Grouping | Module | `kernel` | `port` | `application` | `driver` | `server` |
 | --- | --- | --- | --- | --- | --- | --- |
 | This service itself | `community` | `LocalActor`, `PublicKey`, `LocalActorProvider` | | `LocalActorService` | `LocalIdentity` | `GET /actor` |
-| A service that asked to federate | `producer` | `Producer`, `IsAccepted`, `AcceptFederation`, `RecordAcceptDelivered`, `RecordAcceptFailed`, `ProducerEvent`, `ProducerCodec`, `Follow`, `Accept` | | `ProducerService` | | |
+| A service that asked to federate | `producer` | `Producer`, `IsAccepted`, `AcceptFederation`, `RecordAcceptDelivered`, `RecordAcceptFailed`, `ProducerEvent`, `Follow`, `Accept` | | `ProducerService` | | |
 | Checking what arrives | `intake` | `RemoteActor`, `HttpSignatureVerifier` | `RemoteActorResolver` | `IntakeService`, `InboundFollow`, `IdentifiedFollow`, `InboundCreate`, `IdentifiedCreate` | `SignatureVerifier`, `RemoteClient` as `RemoteActorResolver` | `POST /inbox` |
-| A Note that arrived | `note` | `Note`, `ReceiveNote`, `NoteEvent`, `NoteCodec` | | `NoteService` | | |
+| A Note that arrived | `note` | `Note`, `ReceiveNote`, `NoteEvent` | | `NoteService` | | |
 | Delivering | `delivery` | | `ActivityDelivery` | `AcceptDelivery`, `OutcomeNotRecorded` | `RemoteClient` as `ActivityDelivery`, request signing | starting and stopping `AcceptDelivery` |
-| (shared) | | `id` (`ActorId`, `ActivityId`), `error` | | `eventsource` (`DependOnEventSourceSystem`), `config`, `error` | `remote` (`RemoteClient`), `keys` (`DevelopmentKey`), `config`, `error` | `app`, `database`, `error`, `api_v1`, `openapi` |
+| (shared) | | `id` (`ActorId`, `ActivityId`), `codec` (`JsonCodec`), `error` | | `eventsource` (`DependOnEventSourceSystem`), `config`, `error` | `remote` (`RemoteClient`), `keys` (`DevelopmentKey`), `config`, `error` | `app`, `database`, `error`, `api_v1`, `openapi` |
 
 ### Dependency injection (cake pattern)
 
@@ -86,11 +104,21 @@ own.
   and hands it out through `application::eventsource::DependOnEventSourceSystem`.
   `ProducerService` and `NoteService` send commands to an aggregate's
   `AggregateProxy` with `ask_with_retry` (nitinol's default `RetryPolicy`) and
-  queries with `exec`. The store is fixed to `PostgresStore` in `server`: the
+  queries with `exec`. An aggregate stopped on its idle timeout (see
+  Persistence) stays known to the system until a dispatch fails to reach it;
+  `ask_with_retry` absorbs that failure, and `ProducerService::is_accepted`
+  asks once more when its `exec` fails that way, which replays the aggregate.
+  The store is fixed to `PostgresStore` in `server`: the
   `Handler`, the axum state, `server::router` and the route functions take no
   store type parameter, and no feature switches the store. `application` stays
   generic over the store (`DependOnEventSourceSystem::Store`), so its tests run
   it over `InMemoryStore`.
+- The current time is not a dependency: there is no port for it. It is read
+  with `Timestamp::now()` where it is used and passed down as an argument.
+  `driver::intake::SignatureVerifier` reads it when it verifies a request and
+  hands it to the check of the request's `Date`, which takes it as an
+  argument; request signing reads it to date a delivery; `POST /inbox` reads
+  it when a Create arrives and passes it to `IntakeService::accept_create`.
 - `Handler` owns the driver adapters and the system and implements every
   `DependOn*` trait; for services it answers `type FooService = Self`. The axum
   state is `AppModule(Arc<Handler>)` (`Clone`, `Deref<Target = Handler>`), and
@@ -142,7 +170,9 @@ check decides the answer:
    document `id` not the requested actor or key `owner` not the actor 401;
    inbox not a URL 400 or not allowed 403); `keyId` not the actor's key id 401.
 5. Signature verification: algorithm not `rsa-sha256` 401; `Date` missing,
-   unreadable or more than 300 seconds away 401; unreadable public key 502;
+   not an HTTP date (an IMF-fixdate such as `Mon, 21 Sep 2026 15:06:41 GMT`,
+   or the obsolete RFC 850 and asctime forms, which are read as well) or more
+   than 300 seconds away from the time the request is verified 401; unreadable public key 502;
    SHA-256 digest mismatch 401; signature mismatch 401.
 
 The middleware is attached to the `POST` handler only, so other methods on
@@ -184,7 +214,8 @@ The Accept is delivered by `application::delivery::AcceptDelivery`, a nitinol
 `Projector` of `ProducerEvent` that follows the whole journal in order
 (`catchup_from_global`). For each `FederationAccepted` it delivers the Accept
 (`{actor}/accepts/{Follow id}`, the Follow as `object`), signed with
-`rsa-sha256` over the same five components under keyId `{actor}#main-key`, and
+`rsa-sha256` over the same five components under keyId `{actor}#main-key` and
+dated, as an IMF-fixdate, with the time it is signed, and
 records `AcceptDelivered` or, for a delivery error or error status,
 `AcceptFailed` with the reason. A failed delivery is not retried later; the
 remote gets another Accept by sending its Follow again. Remote HTTP times out
@@ -199,6 +230,11 @@ the events it covers are recorded (in PostgreSQL, through a transaction
 `server::database::PoolTransactions` opens), so a restart resumes after the
 last position saved instead of sending past Accepts again. An event may still
 be taken twice, after a failure or a restart, and its Accept delivered twice.
+Its projector stops on the idle timeout like the aggregates (see Persistence)
+and is started again by the next `ProducerEvent` appended, catching up from
+the saved position. `server::delivery::AcceptDeliveryHandle` tells whether it
+is running (`is_active`) and stops it (`stop`), whether or not it is running at
+the time; after `stop` nothing appended starts it again.
 
 `GET /actor` serves the actor as `application/activity+json` (`Application`
 with `id`, `inbox` and `publicKey`) without a signature.
@@ -208,15 +244,46 @@ in [emumet-contract.md](emumet-contract.md).
 
 ## Persistence
 
-Events are kept with nitinol 0.8's PostgreSQL provider (`nitinol-sqlx` 0.7,
+Events are kept with nitinol 0.11's PostgreSQL provider (`nitinol-sqlx` 0.8,
 `PostgresStore`): the journal, the projection offsets and the snapshots in one
-database. At startup the server, in this order, reads the settings, generates
+database. Each journal row carries, besides the event type and the payload,
+the content type of the payload (`application/json`, the `Format` of
+`kernel::codec::JsonCodec`, which both events are written with) and the revision of the event's shape (1 for
+both events); nitinol writes them from the event's declaration and refuses to
+decode a row whose content type or revision is not the declared one.
+nitinol-sqlx's migration 5, which adds those columns, fails on a journal that
+already holds rows. No migration of the rows written before it is provided,
+as there are none to keep: recreate the development database instead (see
+Run).
+
+`NoteEvent::Received` stores `received_at` as the RFC 3339 string jiff's serde
+writes for a `Timestamp`, such as `"received_at":"2026-09-21T15:06:41Z"`.
+Rows written when it was an object of `secs_since_epoch` and
+`nanos_since_epoch` do not read back: the event stayed at revision 1 and no
+migration of those rows is provided, as there are none to keep. Recreate the
+development database instead (see Run).
+
+At startup the server, in this order, reads the settings, generates
 the signing key, connects to `SHUTTLEPUB_DATABASE_URL`, applies nitinol-sqlx's
 migrations with `PostgresEventStore::migrate` (recorded in
 `nitinol_migrations`), builds the `EventSourceSystem`, starts the Accept
-delivery and then listens. On Ctrl-C it stops listening first and then stops
-the Accept delivery. The application has no migrations of its own yet; one that
-adds a read model will run its own with `sqlx::migrate!()`.
+delivery and then listens. On Ctrl-C (`server::serve`) it stops listening,
+answering the requests already in flight first; then stops the Accept
+delivery; then shuts the `EventSourceSystem` down (nitinol's `Shutdown`),
+which stops every aggregate and projector, and ends once they have all
+stopped. The application has no migrations of its own yet; one that adds a
+read model will run its own with `sqlx::migrate!()`.
+
+The system's processes stop after 5 minutes without a message
+(`server::database::IDLE_TIMEOUT`, the system-wide default of nitinol's
+`ProcessSystem`, which `server::database::event_source_system` takes as an
+argument; there is no setting for it). The aggregates and the Accept
+delivery's projector use that default, none sets its own. A stopped aggregate
+is replayed from its events by the next command or query sent to it. A stopped
+projector is started again by nitinol's projection activator as soon as an
+event it follows is appended through the system, and resumes from its saved
+offset. nitinol's watcher for appends by other writers is left at its default:
+this service is the only writer of its database.
 
 nitinol currently runs on a single node, and so does this service: one process
 per database, with no locking or leader election between processes. That is
@@ -225,6 +292,48 @@ gain the most from horizontal scaling); what running on one node teaches is
 meant to feed nitinol's clustering. nitinol-sqlx enables none of sqlx's TLS
 features, so the connection to PostgreSQL is not encrypted and a server that
 requires TLS cannot be used.
+
+### Schema lock (niti)
+
+The stored shape of `ProducerEvent` and `NoteEvent` is locked in
+`.nitinol/lock/` by [niti](https://github.com/HalsekiRaika/nitinol), nitinol's
+schema lock tool: for each event its shape, its revision and its content type,
+and the versions of the crates outside the workspace its shape uses.
+The events derive serde, so their shape, serde attributes included, decides
+their JSON. `kernel/niti.toml` has the bodies of what else decides the stored
+bytes hashed into the lock: `JsonCodec`'s `encode` and `decode`, the
+hand-written `Serialize` and `Deserialize` of `ActorId` and `ActivityId`, and
+`ActorId::parse` and `ActivityId::parse`, which those `Deserialize`
+implementations call (a hash covers the body of its function only). The
+kernel tests that pin the stored JSON of every event catch a change of the
+bytes too.
+
+How `received_at` is written is decided by jiff, which the shape records only
+by its type, standing in for the encoding with jiff's version. nitinol depends
+on another major version of jiff, so niti cannot tell which one defines the
+type, locks the version as `unknown`, and `scripts/ci/schema-lock-check.sh`
+prints a warning that jiff's encoding has to be confirmed by hand; the warning
+does not make the check fail.
+
+niti and `cargo niti` are in the development shell of `flake.nix`; niti brings
+the nightly toolchain it compiles the workspace with. `.nitinol/lock/` is
+committed with the code:
+
+```sh
+niti lock update                  # write .nitinol/lock/
+scripts/ci/schema-lock-check.sh   # niti lock check
+```
+
+`scripts/ci/schema-lock-check.sh` fails when niti is not on `PATH`. CI and
+`scripts/ci/structural-checks.sh` do not run it, as CI has no niti.
+
+To change an event's shape, or a locked function: make the change, and
+`scripts/ci/schema-lock-check.sh` fails, printing the difference and "raise
+REVISION or revert the change, then run niti lock update". If the stored bytes
+change, decide whether the revision has to be raised
+(`#[event(revision = N)]`; both events are at the default 1) and how rows of
+the earlier revision are read. Then run `niti lock update` and commit the
+change of `.nitinol/lock/` with the code.
 
 ## Provenance
 
@@ -248,10 +357,12 @@ cargo test --workspace --all-features --locked
 cargo build --workspace --locked
 git diff --check
 scripts/ci/structural-checks.sh
+scripts/ci/schema-lock-check.sh   # in the development shell, where niti is
 ```
 
-CI (`.github/workflows/lint-and-test.yml`) runs these and the `openapi-schema`
-job on pushes and pull requests to `main` and `dev`. Federation tests start
+CI (`.github/workflows/lint-and-test.yml`) runs these, except the schema lock
+check, and the `openapi-schema` job on pushes and pull requests to `main` and
+`dev`. Federation tests start
 their remote peers on ephemeral loopback ports.
 
 Each layer tests over its own store. `kernel` tests the aggregates as pure
@@ -264,20 +375,55 @@ contract tests (`server/tests/openapi.rs`, `server/tests/quick_reaction.rs`),
 `server/tests/persistence.rs` and the tests of `server/tests/process.rs` that
 start the binary. `InMemoryStore` appears nowhere in `server`.
 
-Those tests use the server `SHUTTLEPUB_TEST_DATABASE_URL` names if it is set,
-and otherwise start one PostgreSQL container with Docker (testcontainers)
-shared by the tests of a test binary, and a helper process (`sh` and the
-`docker` CLI) removes it once the binary has exited. Each test creates a
-database of its own on it. When neither is available those tests fail rather
-than pass.
+Those tests use the database `SHUTTLEPUB_TEST_DATABASE_URL` names if it is
+set. Otherwise they use the `postgres` database of one PostgreSQL container
+named `shuttlepub-test-postgres`, through the `docker` CLI, shared by every
+test process (`cargo nextest` runs each test in a process of its own): a
+process uses the container if it runs the pinned image, and otherwise removes
+it and starts it anew; when several start it at once, one does and the others
+wait for it. The container is left running after the tests, for the next run
+to use; remove it with `docker rm --force --volumes shuttlepub-test-postgres`.
+Its health check runs every 250 ms while it starts and every 30 s after that.
+Each test creates a schema of its own in that database
+(`shuttlepub_test_<unix seconds>_<uuid>`) and hands the application a URL
+whose `options` set the connection's `search_path` to it, so the application,
+in-process or as the binary, works in that schema without knowing of it; no
+test creates or drops a database. When it ends, it stops the application it
+started (the Accept delivery, then the event-sourcing system, or the binary)
+and then removes the schema with `TestDatabase::remove`, which closes the
+test's connections before dropping it. A test that does not call it, or that
+fails before it, has its schema removed when the `TestDatabase` is dropped,
+which waits for the server for at most a second and otherwise leaves the
+server to finish. The schemas an interrupted run left behind are removed by a
+later run once they are more than an hour old. When neither the URL nor
+Docker is available those tests fail rather than pass. The systems the
+in-process tests build stop their processes after 500 ms
+(`TEST_IDLE_TIMEOUT` in `server/tests/support/postgres.rs`) rather than
+`main`'s 5 minutes.
 
-Test names carry the check they cover: in `server/tests/federation.rs`,
-`f01_`..`f12_` are the Follow checks above, `r01_`..`r09_` the recording and
-Accept delivery of a Follow, `n01_`..`n09_` the Create checks, and `order_`
-which answer wins when one request fails several checks;
-`server/tests/persistence.rs` takes `r01_`, `n01_` and `r06_` (restart) through
-the binary to PostgreSQL, and `server/tests/process.rs` covers startup (`r07_`,
-`r08_`).
+No test's result depends on how long it takes to run. The bounds of the
+300-second window are checked by the unit tests of
+`driver/src/intake/verifier.rs`, which pass the check of a `Date` a fixed time
+as the current one. The tests in `server/tests` read the system's time like
+the application does, and date their requests with the time they are sent,
+which is accepted, or an hour away from it, which is rejected. The tests of
+`application/tests` give the time a Note is received as a fixed `Timestamp`,
+and run on tokio's paused clock (`start_paused`): an idle timeout passes, and
+a stopped projector is started again, as virtual time advances, without
+waiting in real time. Virtual time moves tokio's timers, not
+`Timestamp::now()`, so no test depends on both. The `server` tests do I/O with PostgreSQL and HTTP, during which a
+paused clock would advance on its own and fire timeouts early, so they wait
+in real time, for a state rather than for a fixed delay:
+`server/tests/idle_timeout.rs` keeps only what needs PostgreSQL, that a
+restart after the Accept delivery stopped on its idle timeout and was started
+again sends no Accept twice, and waits the 500 ms for it to stop.
+
+Test names say what they check. In `server/tests/federation.rs`, the tests
+whose names start with `order_` check which answer wins when one request
+fails several checks. `server/tests/shutdown.rs` covers the end on the
+shutdown signal:
+`serving_ends_on_the_signal_with_every_process_of_the_system_stopped` and
+`a_request_in_flight_at_the_signal_is_answered_before_the_system_shuts_down`.
 
 ## OpenAPI contract (`/api/v1`)
 
@@ -311,8 +457,8 @@ framework-level 404/405 responses do not.
 
 ## Quick reaction contract (`/api/v1`)
 
-Contract for decision D03 (favourite emoji at the top of the reaction picker,
-one reaction per Profile and Note). **Contract only: nothing is stored or
+Contract for favourite emoji at the top of the reaction picker and one
+reaction per Profile and Note. **Contract only: nothing is stored or
 synchronised yet.** All routes below are explicit `501 not_implemented` stubs
 (`server/src/api_v1/quick_reaction.rs`); the `200`/`4xx` answers documented in
 the schema describe the behaviour a future implementation must follow. The
@@ -369,25 +515,27 @@ reaction). Every payload is validated against the generated schema, and the
 scenarios are replayed against a small reference model of the semantics above
 that lives in the test only.
 
-### External custom emoji (D09, `remote-emoji-reuse-api-contract`)
+### External custom emoji (`remote-emoji-reuse-api-contract`)
 
 Extends the contract above for reactions made with a custom emoji of another
 server. Still contract only (`501` stubs): nothing is fetched, cached or
 federated. `EmojiRef` is unchanged; the extra facts are optional `EmojiView`
-fields and an optional `view` on the S8 `EmojiReactionCount` chip
-(`personal_domain.rs`):
+fields and an optional `view` on the `EmojiReactionCount` chip of the personal
+domain content contract (`personal_domain.rs`,
+[personal-domain-content-contract.md](../server/docs/personal-domain-content-contract.md)):
 
-- `origin` (same canonical host form as the E8 `ControlDomain`): present
+- `origin` (same canonical host form as the `ControlDomain` of the domain
+  controls that contract projects): present
   exactly for external emoji. Because the server always sends `view` for custom
   emoji chips, the UI decides the globe mark per chip from `view.origin`;
   same-named emoji of different servers are different chips (different `emoji`
   id and `origin`).
 - `image_state` (`present` | `missing`), independent of `availability`: a
   missing image is shown as `:shortcode:` and an `available` emoji can still be
-  selected (d09-q02); after the origin deleted it and the local copy expired
-  (d09-q03, period not part of the contract) it is `unavailable` + `missing`.
+  selected; after the origin deleted it and the local copy expired (the
+  period is not part of the contract) it is `unavailable` + `missing`.
 - `usage` (`existing_reaction_only` | `anywhere`): an external emoji is
-  `existing_reaction_only` (d09-q01): never in the picker, recents or
+  `existing_reaction_only`: never in the picker, recents or
   favourites. Settings `PUT` with one is `422 emoji_usage_not_allowed` at
   `/favorites/{index}` and no settings answer lists one.
 - Reaction `PUT` check order, first match answers: availability (`422
@@ -397,12 +545,14 @@ fields and an optional `view` on the S8 `EmojiReactionCount` chip
   no direct replacement, current reaction stays) → select (`200`). The chip and
   conflict rules only apply to `existing_reaction_only` emoji; Unicode and
   same-server custom emoji keep the replacement behaviour. `DELETE` is
-  unchanged. D03 q09/q10 add nothing to any response, so no field exists for them.
+  unchanged. Delaying the call that removes a reaction and suppressing
+  repeated notifications add nothing to any response, so no field exists for
+  them.
 - `ErrorCode` gained `emoji_usage_not_allowed` (422); `putNoteReaction` now
   documents a `409` (`ErrorBody`).
 
 Tests: scenarios `remote_*.json` (piggy-back lifecycle, missing chip, 409,
 local replacement, availability first, missing image, never a favourite) are
-replayed by the same reference model; `schema_cases.json` gained D09 response
-cases; `tests/fixtures/personal_domain/remote_emoji_chips.json` checks the
+replayed by the same reference model; `schema_cases.json` gained the
+response cases of external custom emoji; `tests/fixtures/personal_domain/remote_emoji_chips.json` checks the
 per-chip origin guarantee (`EmojiReactionCount::check_consistency`).

@@ -1,0 +1,139 @@
+{
+  "kind": "event",
+  "path": "shuttlepub.producer.v1.ProducerEvent",
+  "revision": 1,
+  "content_type": "application/json",
+  "shape_sha256": "7010102d90190695a868fd6fb38d3aceb20ad22be67261bed24b205c82dd65b4",
+  "shape": {
+    "node": "enum",
+    "attrs": [
+      "serde(tag = \"type\")"
+    ],
+    "variants": [
+      {
+        "name": "FederationAccepted",
+        "fields": [
+          {
+            "name": "actor",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "inbox",
+            "type": {
+              "node": "type",
+              "path": "alloc::string::String"
+            }
+          },
+          {
+            "name": "follow",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "AcceptDelivered",
+        "fields": [
+          {
+            "name": "follow",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "name": "AcceptFailed",
+        "fields": [
+          {
+            "name": "follow",
+            "type": {
+              "node": "struct",
+              "fields": [
+                {
+                  "name": "raw",
+                  "type": {
+                    "node": "type",
+                    "path": "alloc::string::String"
+                  }
+                },
+                {
+                  "name": "url",
+                  "type": {
+                    "node": "type",
+                    "path": "url::Url"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "reason",
+            "type": {
+              "node": "type",
+              "path": "alloc::string::String"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "info": {
+    "type": "kernel::producer::event::ProducerEvent",
+    "codec": "kernel::codec::JsonCodec",
+    "crate": "kernel",
+    "serialize": "derived",
+    "deserialize": "derived"
+  }
+}
