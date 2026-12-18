@@ -141,11 +141,11 @@
       },
       "locked": {
         "dir": "tools/niti",
-        "lastModified": 1797375500,
-        "narHash": "sha256-64UQWf2Bh782Qj1SUtWP5XlNBQMiS/7Zb1YrIsPLEog=",
+        "lastModified": 1797555127,
+        "narHash": "sha256-ywAK0cBPvsWjYM870T7R/+FpgWjrutY3uIQHGuMOXwY=",
         "owner": "HalsekiRaika",
         "repo": "nitinol",
-        "rev": "c1870db9afe40ac323f71c0b627af42323a052e0",
+        "rev": "1628cc5292af50b194df5a584c164e2c9407ad18",
         "type": "github"
       },
       "original": {

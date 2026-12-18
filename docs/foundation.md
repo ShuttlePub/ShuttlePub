@@ -244,7 +244,7 @@ in [emumet-contract.md](emumet-contract.md).
 
 ## Persistence
 
-Events are kept with nitinol 0.11's PostgreSQL provider (`nitinol-sqlx` 0.8,
+Events are kept with nitinol 0.12's PostgreSQL provider (`nitinol-sqlx` 0.9,
 `PostgresStore`): the journal, the projection offsets and the snapshots in one
 database. Each journal row carries, besides the event type and the payload,
 the content type of the payload (`application/json`, the `Format` of
@@ -309,11 +309,8 @@ kernel tests that pin the stored JSON of every event catch a change of the
 bytes too.
 
 How `received_at` is written is decided by jiff, which the shape records only
-by its type, standing in for the encoding with jiff's version. nitinol depends
-on another major version of jiff, so niti cannot tell which one defines the
-type, locks the version as `unknown`, and `scripts/ci/schema-lock-check.sh`
-prints a warning that jiff's encoding has to be confirmed by hand; the warning
-does not make the check fail.
+by its type, standing in for the encoding with jiff's version, which
+`.nitinol/lock/crates.json` holds.
 
 niti and `cargo niti` are in the development shell of `flake.nix`; niti brings
 the nightly toolchain it compiles the workspace with. `.nitinol/lock/` is

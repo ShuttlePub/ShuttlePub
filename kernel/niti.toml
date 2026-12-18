@@ -16,10 +16,7 @@
 #
 # `received_at` of `NoteEvent` is a `jiff::Timestamp`, which jiff's serde
 # writes as an RFC 3339 string. The shape records it by its type only, and
-# `crates.json` stands in for the encoding with the version of jiff. nitinol
-# depends on another major version of jiff, so niti cannot tell which package
-# defines the type: it locks the version as `unknown`, and `niti lock check`
-# warns that jiff's encoding has to be confirmed by hand every time it runs.
+# `crates.json` stands in for the encoding with the version of jiff.
 [lock]
 functions = [
   "kernel::codec::<impl nitinol::contract::Codec for JsonCodec>::encode",
